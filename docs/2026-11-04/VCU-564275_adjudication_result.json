@@ -1,0 +1,439 @@
+{
+  "conclusions": [
+    {
+      "statement": "日志窗口内不存在 Bug 描述的『车窗往下20%』语音指令，全窗口仅出现『车窗往上一点』(14:14:13.416) 与『车窗往上百分之二十』(14:14:23.104)，方向与 Bug 描述相反，说明 Bug 触发交互很可能不在本日志窗口内，或被 ASR 误识为『往上』",
+      "confidence": "high",
+      "evidence_refs": [
+        "R20"
+      ],
+      "line_refs": [],
+      "category": "confirmed",
+      "severity": "critical",
+      "root_cause_or_symptom": "symptom"
+    },
+    {
+      "statement": "ASR 存在歧义：本地 mldmVar 输出『吹窗往上一点』，云端 mCdmVar 输出『车窗往上一点』，handleMixSpeechText 采用 cdm var，说明语音识别层存在不稳定歧义，但该歧义仅涉及方向/词形，不涉及左右侧",
+      "confidence": "high",
+      "evidence_refs": [
+        "R15",
+        "R16"
+      ],
+      "line_refs": [],
+      "category": "confirmed",
+      "severity": "important",
+      "root_cause_or_symptom": "observation"
+    },
+    {
+      "statement": "所有语音文本均不含『左/右』侧信息，dealContextMsg drive_doa = -1（DOA 声源定位无效），VA 指令的左右侧 zone 来源无法从日志确认，无法验证『后排左侧被误解析为右侧』假设",
+      "confidence": "medium",
+      "evidence_refs": [
+        "R17",
+        "R18"
+      ],
+      "line_refs": [],
+      "category": "possible",
+      "severity": "important",
+      "root_cause_or_symptom": "root_cause"
+    },
+    {
+      "statement": "SDV_CoreService 车窗 TopicMapper 存在字段名跨 mapper 复用：FrontRightWindowTopicMapper 使用 srrvcpwlsCurrSeltnVal（右后字段名），RearLeft/RearRight/ThirdRowRight 均返回 CurrSeltnVal=1，左右信号源疑似串用，是左右侧映射错误的候选根因",
+      "confidence": "medium",
+      "evidence_refs": [
+        "R13",
+        "R14"
+      ],
+      "line_refs": [],
+      "category": "possible",
+      "severity": "important",
+      "root_cause_or_symptom": "root_cause"
+    },
+    {
+      "statement": "CPECallbackController (PID 8758) 持续丢弃 carProperty 事件 propId 291504647，lookup_signal_id 对 291504647/557908451 均无匹配，该属性若为车窗锁状态则可能导致锁状态未刷新（H3 候选）",
+      "confidence": "low",
+      "evidence_refs": [
+        "R13",
+        "R14"
+      ],
+      "line_refs": [],
+      "category": "possible",
+      "severity": "important",
+      "root_cause_or_symptom": "root_cause"
+    },
+    {
+      "statement": "14:14:13.414 的『车窗往上一点』交互未产生有效输出（doWidget widgetObj=null、doTts nlg/audioUrl/emotion 全空、doOutputText display 空），该次交互被丢弃，不是触发 Bug 的那次交互",
+      "confidence": "high",
+      "evidence_refs": [
+        "R15",
+        "R16"
+      ],
+      "line_refs": [],
+      "category": "confirmed",
+      "severity": "info",
+      "root_cause_or_symptom": "observation"
+    },
+    {
+      "statement": "ChildLockRepository (PID 7317) 仅有 onSpeedOfVehicleSignalChanged 0.0 每秒重复，无车窗锁状态查询/areaId 比对日志，无法从该模块验证左右侧锁状态查询映射",
+      "confidence": "high",
+      "evidence_refs": [
+        "R17"
+      ],
+      "line_refs": [],
+      "category": "confirmed",
+      "severity": "info",
+      "root_cause_or_symptom": "observation"
+    }
+  ],
+  "overall_confidence": "low",
+  "core_conflict": "用户期望后排左侧车窗下降20%并收到『二排左侧车窗锁住』提示，但日志窗口内既无『往下20%』指令（仅有『往上』），也未捕获到『二排右侧车窗锁住』完整 TTS 文案，Bug 触发交互不在本日志窗口内，无法完成根因定位",
+  "error_code_meaning": "propId 291504647 为 CarProperty 数值属性 ID（非信号 ID），lookup_signal_id 无匹配，具体对应属性未知；疑似车窗锁相关属性被 CPECallbackController 持续丢弃",
+  "causal_chain": "日志窗口不含『车窗往下20%』指令（仅有『往上』）→ 无法定位 Bug 触发交互 → TTS 文案『二排右侧车窗锁住』未在日志中完整捕获 → 左右侧 zone 来源（DOA=-1 无效、文本无左右侧）无法确认 → 候选根因（TopicMapper 字段名跨 mapper 复用 / propId 291504647 丢事件 / VA zone 解析）均无法闭环验证",
+  "conflicts": [
+    {
+      "description": "Bug 描述操作为『车窗往下20%』，但日志窗口内仅有『车窗往上一点』和『车窗往上百分之二十』",
+      "resolution": "采信日志事实：Bug 触发交互不在本日志窗口内，或 ASR 将『往下』误识为『往上』；但方向错误无法解释左右侧错误主症状，故 H4 仅部分成立"
+    },
+    {
+      "description": "Bug 描述 TTS 反馈『二排右侧车窗锁住了需要手动解锁』，但日志中未搜到该完整文案",
+      "resolution": "采信负向证据：TTS 文案未在窗口内出现，说明 Bug 场景的 dm.output 不在本窗口，无法从文案反推 zone 参数"
+    }
+  ],
+  "unknowns": [
+    "Bug 触发交互（『车窗往下20%』）的实际日志位置，可能在本日志窗口之外",
+    "TTS 文案『二排右侧车窗锁住了需要手动解锁』的完整生成日志及其 zone 参数来源",
+    "VA 指令左右侧 zone 的实际来源（DOA=-1 无效，文本无左右侧，seat/上下文字段未定位）",
+    "propId 291504647 对应的具体 CarProperty 属性及其与车窗锁状态的关系",
+    "FrontRightWindowTopicMapper 复用 srrvcpwls 字段名是否为设计如此还是左右信号串用缺陷",
+    "ChildLockRepository 车窗锁状态查询的 areaId 映射逻辑（无相关日志）"
+  ],
+  "signal_chain": {
+    "request_chain": [
+      {
+        "node": "ASR 本地识别 (magnus)",
+        "input": "语音音频",
+        "output": "{\"var\":\"车窗往上百分之二十\"}",
+        "latency": "~未知",
+        "pid": "5593",
+        "line": "未定位"
+      },
+      {
+        "node": "ASR 云端识别 (AI-dms_WebsocketClient)",
+        "input": "语音音频",
+        "output": "sentence=车窗往上一点",
+        "latency": "~1.3s",
+        "pid": "5593",
+        "line": "未定位"
+      },
+      {
+        "node": "AIN-DuiFullDuplexOutputer",
+        "input": "origin text:车窗往上一点",
+        "output": "dealInputMsg",
+        "latency": "~未知",
+        "pid": "5593",
+        "line": "未定位"
+      },
+      {
+        "node": "AIN-DuiHomeOutputer",
+        "input": "topic=context.input.text, parts={\"var\":\"车窗往上一点\"}",
+        "output": "onMessage",
+        "latency": "~未知",
+        "pid": "5593",
+        "line": "未定位"
+      },
+      {
+        "node": "SDV_CoreService 车窗 TopicMapper",
+        "input": "SomeIp 车窗信号",
+        "output": "CurrSeltnVal=1, WndAval=true, WndCfg=true",
+        "latency": "~未知",
+        "pid": "5300",
+        "line": "未定位"
+      }
+    ],
+    "callback_chain": [
+      {
+        "node": "SDV_CoreService SomeIp 回调",
+        "input": "sRlVCPWLSCurrSeltnVal/srrvcpwlsCurrSeltnVal",
+        "output": "Topic 发布",
+        "latency": "~未知",
+        "pid": "5300",
+        "line": "未定位"
+      },
+      {
+        "node": "CPECallbackController",
+        "input": "carProperty propId 291504647",
+        "output": "Dropping carProperty（丢弃）",
+        "latency": "~未知",
+        "pid": "8758",
+        "line": "未定位"
+      },
+      {
+        "node": "TTS 输出 (dm.output)",
+        "input": "skillId=2024031500000086",
+        "output": "TTS 文案（内容截断，未见二排右侧车窗锁住）",
+        "latency": "~未知",
+        "pid": "5593",
+        "line": "未定位"
+      }
+    ]
+  },
+  "state_comparison": [
+    {
+      "field": "语音指令方向",
+      "before": "期望：车窗往下20%",
+      "after": "日志：车窗往上一点/往上百分之二十",
+      "anomaly": "异常：方向相反，Bug 触发交互不在窗口内或被误识"
+    },
+    {
+      "field": "VA 左右侧 zone",
+      "before": "期望：后排左侧",
+      "after": "日志：文本无左右侧，DOA=-1 无效",
+      "anomaly": "异常：zone 来源无法确认"
+    },
+    {
+      "field": "RearLeft CurrSeltnVal",
+      "before": "未知",
+      "after": "1",
+      "anomaly": "正常：值存在"
+    },
+    {
+      "field": "RearRight CurrSeltnVal",
+      "before": "未知",
+      "after": "1",
+      "anomaly": "正常：值存在"
+    },
+    {
+      "field": "FrontRight TopicMapper 字段名",
+      "before": "未知",
+      "after": "srrvcpwlsCurrSeltnVal（右后字段名）",
+      "anomaly": "异常：字段名跨 mapper 复用，疑似左右串用"
+    },
+    {
+      "field": "propId 291504647 事件",
+      "before": "未知",
+      "after": "持续 Dropping",
+      "anomaly": "异常：属性事件被丢弃"
+    }
+  ],
+  "timeline": [
+    {
+      "time": "14:12:07.286",
+      "event": "SDV_CoreService 车窗 SomeIp 回调批量到达",
+      "detail": "RearLeft/RearRight/FrontRight CurrSeltnVal=1",
+      "pid": "5300",
+      "line": "未定位"
+    },
+    {
+      "time": "14:13:00.000",
+      "event": "Bug 问题时间点",
+      "detail": "窗口内无对应『往下20%』指令",
+      "pid": "-",
+      "line": "未定位"
+    },
+    {
+      "time": "14:14:13.411",
+      "event": "ASR 歧义",
+      "detail": "mldmVar=吹窗往上一点 vs mCdmVar=车窗往上一点",
+      "pid": "5593",
+      "line": "未定位"
+    },
+    {
+      "time": "14:14:13.414",
+      "event": "交互无有效输出",
+      "detail": "doWidget widgetObj=null, doTts 全空, doOutputText display 空",
+      "pid": "5593",
+      "line": "未定位"
+    },
+    {
+      "time": "14:14:13.416",
+      "event": "语音文本进入 DUI",
+      "detail": "origin text:车窗往上一点",
+      "pid": "5593",
+      "line": "未定位"
+    },
+    {
+      "time": "14:14:14.741",
+      "event": "云端 ASR 返回",
+      "detail": "sentence=车窗往上一点, pinyin=che chuang wang shang yi dian",
+      "pid": "5593",
+      "line": "未定位"
+    },
+    {
+      "time": "14:14:15.906",
+      "event": "dm.output 消息",
+      "detail": "skillId=2024031500000086, requestId=6d0bb0de..., 内容截断",
+      "pid": "5593",
+      "line": "未定位"
+    },
+    {
+      "time": "14:14:23.104",
+      "event": "本地 ASR 输出",
+      "detail": "{\"var\":\"车窗往上百分之二十\"}",
+      "pid": "5593",
+      "line": "未定位"
+    }
+  ],
+  "e2e_timing": [
+    {
+      "chain": "ASR 云端识别",
+      "start_node": "语音输入",
+      "end_node": "AI-dms_WebsocketClient",
+      "start_time": "14:14:13.416",
+      "end_time": "14:14:14.741",
+      "latency": "~1325ms"
+    },
+    {
+      "chain": "DUI 输出",
+      "start_node": "AIN-DuiHomeOutputer",
+      "end_node": "dm.output",
+      "start_time": "14:14:13.416",
+      "end_time": "14:14:15.906",
+      "latency": "~2490ms"
+    },
+    {
+      "chain": "本地 ASR",
+      "start_node": "magnus asr_local",
+      "end_node": "ldm-LAsrProcessor",
+      "start_time": "14:14:23.104",
+      "end_time": "14:14:23.104",
+      "latency": "~0ms"
+    }
+  ],
+  "recommended_actions": [
+    "扩大日志时间窗口至 14:12:06 之前或 14:14:15 之后，定位真正的『车窗往下20%』交互及其 dm.output 完整文案，确认 TTS 文案 zone 参数来源",
+    "用 lookup_code_owner 查询 CPECallbackController 与 ChildLockRepository 归属模块，确认 propId 291504647 对应的 CarProperty 属性，判断丢事件是否影响车窗锁状态刷新",
+    "深挖 SDV_CoreService 中 FrontRightWindowTopicMapper 复用 srrvcpwls 字段名的代码，确认是否为左右信号串用缺陷（H1 候选根因）",
+    "补充 VA 语音解析层 zone/seat 字段日志（当前 DOA=-1 无效、文本无左右侧），确认后排左侧 zone 如何传递到车窗锁状态查询与 TTS 文案生成",
+    "补充 ChildLockRepository 车窗锁状态查询的 areaId 映射日志，验证查左后是否实际读右后锁状态"
+  ],
+  "verdict": {
+    "type": "honest_exit",
+    "attribution": "无法定位到具体断点模块；候选归属为 VA 语音解析层（PID 5593 zone 来源不明）或 SDV_CoreService 车窗 TopicMapper（PID 5300 字段名跨 mapper 复用）",
+    "mechanism": "无法确认断裂机制：日志窗口内不含 Bug 触发交互（『车窗往下20%』），TTS 文案『二排右侧车窗锁住』未完整捕获，左右侧 zone 来源与锁状态查询映射均无直接日志证据",
+    "decision_point": "需先定位 Bug 触发交互的日志位置，再沿 VA zone → 车窗锁状态查询 areaId → TTS 文案 zone 逐跳验证",
+    "evidence_gaps": [
+      "日志窗口内无『车窗往下20%』指令",
+      "TTS 文案『二排右侧车窗锁住了需要手动解锁』完整内容未捕获",
+      "VA 指令左右侧 zone 来源无法确认（DOA=-1 无效，文本无左右侧）",
+      "propId 291504647 对应属性未知",
+      "ChildLockRepository 无 areaId 映射日志"
+    ],
+    "suggested_supplements": [
+      "包含 Bug 触发交互（『车窗往下20%』）的完整日志片段",
+      "VA 语音解析层 zone/seat 字段的详细日志",
+      "TTS 文案生成处（含 zone 参数）的日志",
+      "ChildLockRepository 车窗锁状态查询 areaId 映射日志",
+      "SDV_CoreService 车窗 TopicMapper 字段映射代码或 WIKI 文档"
+    ]
+  },
+  "breakpoint_module": {
+    "module_name": "未定位（候选：VA 语音解析层 PID 5593 / SDV_CoreService 车窗 TopicMapper PID 5300）",
+    "pid": "5593 / 5300",
+    "root_cause_attribution": "无法确认断点：Bug 触发交互不在日志窗口内，左右侧 zone 来源与锁状态查询映射均无直接证据，仅存在 TopicMapper 字段名跨 mapper 复用与 propId 丢事件两个候选异常",
+    "confidence": 0.2,
+    "key_evidence_ids": [
+      "R13",
+      "R14",
+      "R15",
+      "R16",
+      "R17",
+      "R20"
+    ]
+  },
+  "module_sections": [
+    {
+      "module_name": "ASR 语音识别层 (magnus / AI-dms_WebsocketClient)",
+      "is_breakpoint": false,
+      "key_logs": [
+        {
+          "time": "14:14:13.411",
+          "line": "未定位",
+          "content": "mldmVar=吹窗往上一点 vs mCdmVar=车窗往上一点, handleMixSpeechText :use cdm var",
+          "is_breakpoint_line": false
+        },
+        {
+          "time": "14:14:14.741",
+          "line": "未定位",
+          "content": "wssocket Receiving = {... \"sentence\":\"车窗往上一点\",\"pinyin\":\"che chuang wang shang yi dian\"}",
+          "is_breakpoint_line": false
+        },
+        {
+          "time": "14:14:23.104",
+          "line": "未定位",
+          "content": "magnus asr_local.cc:595 {\"var\":\"车窗往上百分之二十\"}",
+          "is_breakpoint_line": false
+        }
+      ]
+    },
+    {
+      "module_name": "DUI 语音交互层 (AIN-DuiHomeOutputer / AIN-DuiFullDuplexOutputer)",
+      "is_breakpoint": false,
+      "key_logs": [
+        {
+          "time": "14:14:13.416",
+          "line": "未定位",
+          "content": "AIN-DuiHomeOutputer: start onMessage with: topic = context.input.text, parts = {\"var\":\"车窗往上一点\"}",
+          "is_breakpoint_line": false
+        },
+        {
+          "time": "14:14:13.416",
+          "line": "未定位",
+          "content": "AIN-DuiFullDuplexOutputer: dealInputMsg origin text:车窗往上一点",
+          "is_breakpoint_line": false
+        },
+        {
+          "time": "14:14:13.414",
+          "line": "未定位",
+          "content": "doWidget, widgetObj = null; doTts nlg=, audioUrl=, emotion=; doOutputText, display=",
+          "is_breakpoint_line": false
+        }
+      ]
+    },
+    {
+      "module_name": "SDV_CoreService 车窗 TopicMapper",
+      "is_breakpoint": true,
+      "key_logs": [
+        {
+          "time": "14:12:07.286",
+          "line": "未定位",
+          "content": "[RearLeftWindowTopicMapper]someIp sRlVCPWLSCurrSeltnVal: 1 rlWndAval: true sRlWndCfg: true",
+          "is_breakpoint_line": false
+        },
+        {
+          "time": "14:12:07.286",
+          "line": "未定位",
+          "content": "[RearRightWindowTopicMapper]someIp srrvcpwlsCurrSeltnVal: 1 rrWndAval: true rrWndCfg: true",
+          "is_breakpoint_line": false
+        },
+        {
+          "time": "14:12:07.286",
+          "line": "未定位",
+          "content": "[FrontRightWindowTopicMapper]someIp srrvcpwlsCurrSeltnVal: 1 psWndAval: true psWndCfg: true",
+          "is_breakpoint_line": true
+        }
+      ]
+    },
+    {
+      "module_name": "CPECallbackController (CarProperty 回调)",
+      "is_breakpoint": false,
+      "key_logs": [
+        {
+          "time": "14:13:00 附近",
+          "line": "未定位",
+          "content": "Dropping carProperty propId 291504647",
+          "is_breakpoint_line": false
+        }
+      ]
+    },
+    {
+      "module_name": "ChildLockRepository",
+      "is_breakpoint": false,
+      "key_logs": [
+        {
+          "time": "14:13:00 附近",
+          "line": "未定位",
+          "content": "onSpeedOfVehicleSignalChanged 0.0（每秒重复，无车窗锁状态查询日志）",
+          "is_breakpoint_line": false
+        }
+      ]
+    }
+  ]
+}

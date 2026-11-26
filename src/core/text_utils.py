@@ -18,6 +18,8 @@ def normalize_datetime_text(text: str) -> str:
     """
     # 破折号/全角横线替换为空格（U+2013 en-dash, U+2014 em-dash, U+2015 horizontal bar, U+FF0D fullwidth hyphen-minus）
     text = re.sub(r'[\u2013\u2014\u2015\uFF0D]+', ' ', text)
+    # 时间部分数字间的点号替换为冒号（16.29 → 16:29，仅匹配前后有空/行边界的数字对）
+    text = re.sub(r'(?<=[\s^])(\d{1,2})[.](\d{1,2})', r'\1:\2', text)
     # 数字间的中文分号/半角分号替换为冒号（8；44 → 8:44, 8;44 → 8:44）
     text = re.sub(r'(\d)\s*[;；]\s*(\d)', r'\1:\2', text)
     # 全角冒号替换为半角冒号（支持中文输入法场景）

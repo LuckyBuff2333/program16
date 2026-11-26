@@ -281,6 +281,28 @@ def _is_valid_date(year: int, month: int, day: int) -> bool:
     return 1 <= day <= max_days[month - 1]
 
 
+# Unix epoch 零在 UTC+8 下的标准表示，常见于 RTC 未初始化或时间戳占位符
+_EPOCH_ZERO_STR = "1970-01-01 08:00:00"
+
+
+def _is_epoch_zero(time_str: str) -> bool:
+    """判断时间字符串是否为 Unix epoch 零（设备时钟未同步导致的时间）
+
+    所有 1970-01-01 的时间均视为 epoch zero：
+    - 设备时钟未初始化时，任何时刻都是距 epoch 的偏移
+    - 无论是 00:01:59 还是 08:12:40，均来自同一次未同步时钟的启动会话
+    """
+    if not time_str:
+        return False
+    s = time_str.strip()
+    if s == _EPOCH_ZERO_STR:
+        return True
+    if len(s) < 19:
+        return False
+    # 只要是 1970-01-01 就视为 epoch zero
+    return s[:10] == "1970-01-01"
+
+
 def _parse_datetime_string(text: str) -> tuple:
     """尝试多种格式解析日期时间字符串，返回 (标准化时间字符串, datetime) 或 None
 
@@ -294,7 +316,10 @@ def _parse_datetime_string(text: str) -> tuple:
         try:
             ts = datetime.strptime(text[:len("2025-04-15 19:07:30")], fmt)
             if _is_valid_date(ts.year, ts.month, ts.day):
-                return (ts.strftime("%Y-%m-%d %H:%M:%S"), ts)
+                result_str = ts.strftime("%Y-%m-%d %H:%M:%S")
+                if _is_epoch_zero(result_str):
+                    continue
+                return (result_str, ts)
         except (ValueError, IndexError):
             continue
     # 正则提取 YYYY/MM/DD HH:MM 格式
@@ -305,7 +330,10 @@ def _parse_datetime_string(text: str) -> tuple:
             try:
                 ts = datetime.strptime(raw, fmt)
                 if _is_valid_date(ts.year, ts.month, ts.day):
-                    return (ts.strftime("%Y-%m-%d %H:%M:%S"), ts)
+                    result_str = ts.strftime("%Y-%m-%d %H:%M:%S")
+                    if _is_epoch_zero(result_str):
+                        continue
+                    return (result_str, ts)
             except ValueError:
                 continue
     # 正则提取 YYYY.M.D HH:MM 格式
@@ -316,7 +344,10 @@ def _parse_datetime_string(text: str) -> tuple:
             try:
                 ts = datetime.strptime(raw, fmt)
                 if _is_valid_date(ts.year, ts.month, ts.day):
-                    return (ts.strftime("%Y-%m-%d %H:%M:%S"), ts)
+                    result_str = ts.strftime("%Y-%m-%d %H:%M:%S")
+                    if _is_epoch_zero(result_str):
+                        continue
+                    return (result_str, ts)
             except ValueError:
                 continue
     return None
@@ -1014,15 +1045,11 @@ def _extract_trigger_time_from_issue_impl(issue: dict, return_source: bool = Fal
                     return _ret(_supplement_from_gmlogger(issue, best_time), "标题")
                 logger.info("从标题中提取到时间: %s", best_time)
                 return _ret(_supplement_from_gmlogger(issue, best_time), "标题")
-    # ---- 2. 自定义字段（Initial Setting / Operation Schedule / Unit Test）----
-    # 自定义字段中的 Time 是人工明确标注的时间，优先于评论区/描述中的偶发时间
-    custom_time = _extract_from_custom_fields(issue)
-    if custom_time:
-        return _ret(_supplement_from_gmlogger(issue, custom_time), "字段")
-    # ---- 3. 评论区（按时间正序，跳过AI分析评论，优先原始问题描述）----
+    # ---- 2. 评论区（按时间正序，跳过AI分析评论，优先原始问题描述）----
+    # 评论区时间来自设备日志，比自定义字段更贴近实际触发时间
     comment_obj = fields.get("comment") or {}
     raw_comments = comment_obj.get("comments") or []
-    raw_comments.sort(key=lambda c: c.get("created", ""))  # 正序：最早的评论最接近问题发生时间
+    raw_comments.sort(key=lambda c: c.get("created", ""), reverse=True)  # 倒序：最新评论时间更贴近实际触发时间
     # mock 格式：顶层 comments 列表，无创建时间信息
     if not raw_comments and issue.get("comments"):
         _ct = extract_trigger_time_from_comments(issue["comments"])
@@ -1046,8 +1073,16 @@ def _extract_trigger_time_from_issue_impl(issue: dict, return_source: bool = Fal
             if log_times:
                 best = _pick_best_time(log_text, log_times)
                 if best:
+                    if _is_epoch_zero(best[0]):
+                        # 当前评论时间为 epoch zero，跳过继续看下一条评论
+                        logger.info("评论区日志时间 %s 为 epoch zero，跳过", best[0])
+                        continue
                     logger.info("从评论区日志相关行中提取到时间: %s", best[0])
                     return _ret(best[0], "评论")
+    # ---- 3. 自定义字段（Initial Setting / Operation Schedule / Unit Test）----
+    custom_time = _extract_from_custom_fields(issue)
+    if custom_time:
+        return _ret(_supplement_from_gmlogger(issue, custom_time), "字段")
     # ---- 4. 描述(description) ----
     description = fields.get("description") or ""
     if isinstance(description, dict):
@@ -1188,7 +1223,12 @@ def extract_trigger_time_from_issue(issue: dict, return_source: bool = False, sk
     value = _extract_trigger_time_with_capture_guard(
         issue, return_source=return_source, skip_attachment=skip_attachment)
     if return_source and isinstance(value, tuple):
-        return _guard_jira_time(issue, value[0]), value[1]
+        time_str = value[0]
+        if _is_epoch_zero(time_str):
+            time_str = ""
+        return _guard_jira_time(issue, time_str), value[1]
+    if _is_epoch_zero(value):
+        value = ""
     return _guard_jira_time(issue, value)
 
 
