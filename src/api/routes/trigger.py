@@ -471,6 +471,7 @@ async def batch_read_trigger_times(req: BugidListRequest):
     if not bugids:
         return _fail("请输入 jira 号列表")
     cache_only = req.cache_only
+    include_error_mapping = bool(req.include_error_mapping)
     loop = asyncio.get_event_loop()
     # 自动选择策略：少量用 filter 搜索，批量用全量缓存
     if len(bugids) <= _FILTER_SEARCH_THRESHOLD:
@@ -482,11 +483,11 @@ async def batch_read_trigger_times(req: BugidListRequest):
     result, extracted_count, batch_to_cloud = [], 0, {}
     batch_refs = {}
     # 查询数据沉淀中每个 bugid 的最新失败记录错误映射；
-    # 大数量缓存查询（Jira 全量结果）不需要错误映射，避免额外扫描多张表。
-    if cache_only and len(bugids) > 500:
-        error_map = {}
-    else:
+    # 大数量缓存查询（Jira 全量结果）默认不查，时间修改勾选后再单独查。
+    if include_error_mapping and not (cache_only and len(bugids) > 500):
         error_map = await loop.run_in_executor(None, _query_latest_error_mappings, bugids)
+    else:
+        error_map = {}
     for bugid in bugids:
         current_time = local_times.get(bugid, "")
         if not current_time and not cache_only:
@@ -520,6 +521,18 @@ async def batch_read_trigger_times(req: BugidListRequest):
     strategy = "搜索" if len(bugids) <= _FILTER_SEARCH_THRESHOLD else "全量"
     return _ok({"rows": result, "total": len(result), "hit": hit_count},
                f"查询完成({strategy})：{len(result)} 个 Jira 号，{hit_count} 个有记录（本地命中 {hit_count - extracted_count}，新提取 {extracted_count}）")
+
+
+@router.post("/api/trigger_time/error_mappings")
+async def query_trigger_error_mappings(req: BugidListRequest):
+    """按需查询数据沉淀中每个 Jira 的最新错误映射（时间修改勾选后使用）"""
+    from src.api.routes.shared import ok as _ok, fail as _fail
+    bugids = list(dict.fromkeys(b.strip() for b in req.bugids if b.strip()))
+    if not bugids:
+        return _fail("请输入 jira 号列表")
+    loop = asyncio.get_event_loop()
+    error_map = await loop.run_in_executor(None, _query_latest_error_mappings, bugids)
+    return _ok({"mappings": error_map}, f"错误映射查询完成：{len(bugids)} 个 Jira")
 
 
 @router.post("/api/trigger_time/update", response_model=ApiResponse)
