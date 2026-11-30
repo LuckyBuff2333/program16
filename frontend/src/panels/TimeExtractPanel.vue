@@ -287,6 +287,7 @@
           <div style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
             <el-button type="primary" :loading="timeEdit.loading" :disabled="!timeEdit.input.trim()" @click="loadCloudTimes">读取云端时间</el-button>
             <el-button :disabled="!timeEdit.rows.length || timeEdit.saving" @click="clearCloudTimes">清空</el-button>
+            <el-checkbox v-model="timeEdit.readErrorMapping" :disabled="timeEdit.loading">读取最新错误映射</el-checkbox>
             <span style="font-size:12px;color:#909399">{{ timeEdit.statusMsg }}</span>
           </div>
           <div style="margin-top:6px;font-size:12px;color:#c0c4cc">
@@ -413,7 +414,7 @@ export default {
       },
       timeEdit: {
         input: '', rows: [] as any[], loading: false, saving: false, writebackVcsLoading: false, statusMsg: '',
-        errorMappingFilter: 'all',
+        errorMappingFilter: 'all', readErrorMapping: false,
       },
     };
   },
@@ -820,6 +821,20 @@ export default {
         const hit = (res.data && res.data.hit) || 0;
         this.timeEdit.statusMsg = res.message || `读取 ${rows.length} 个，${hit} 个有云端时间`;
         ElMessage.success(`读取完成：${rows.length} 个 Jira 号，${hit} 个有云端时间`);
+        // 云端时间先展示；勾选后再查询最新错误映射
+        if (this.timeEdit.readErrorMapping && this.timeEdit.rows.length) {
+          this.timeEdit.statusMsg = `云端时间已读取，正在查询最新错误映射...`;
+          try {
+            const mapRes = await api('/api/trigger_time/error_mappings', {
+              method: 'POST', body: JSON.stringify({ bugids }),
+            });
+            const mappings = (mapRes.data && mapRes.data.mappings) || {};
+            for (const row of this.timeEdit.rows) row.error_mapping = mappings[row.bugid] || '';
+            this.timeEdit.statusMsg = `读取完成：${rows.length} 个，已加载最新错误映射`;
+          } catch (e) {
+            this.timeEdit.statusMsg = `云端时间已读取，错误映射加载失败`;
+          }
+        }
       } catch (e) {
         this.timeEdit.statusMsg = '读取失败';
       } finally {
