@@ -204,6 +204,7 @@ export default {
       cacheLoaded: false,
       cacheAbortCtrl: null as AbortController | null,
       cacheReqSeq: 0,
+      cloudCacheMap: {} as Record<string, { has: boolean; ts: number }>,
       rows: [] as any[],
       errors: [] as any[],
       mode: 'keys',
@@ -486,20 +487,43 @@ export default {
       const seq = this.cacheReqSeq;
       const ctrl = new AbortController();
       this.cacheAbortCtrl = ctrl;
+      const ttl = 10 * 60 * 1000;
+      const now = Date.now();
+      const keys = this.rows.map((r: any) => r.key);
+      const cachedMap: Record<string, boolean> = {};
+      const missing: string[] = [];
+      for (const key of keys) {
+        const entry = this.cloudCacheMap[key];
+        if (entry && now - entry.ts < ttl) cachedMap[key] = entry.has;
+        else missing.push(key);
+      }
+      // 10 分钟内全部命中本地缓存，不再请求云端
+      if (!missing.length) {
+        this.rows = this.rows.map((r: any) => ({ ...r, has_cloud_cache: cachedMap[r.key] === true }));
+        this.cacheLoaded = true;
+        this.cacheLoading = false;
+        this.cacheAbortCtrl = null;
+        return;
+      }
       this.cacheLoading = true;
       try {
-        const keys = this.rows.map((r: any) => r.key);
         const result = await api('/api/trigger_time/batch_read', {
           method: 'POST',
-          body: JSON.stringify({ bugids: keys, cache_only: true, include_error_mapping: false }),
+          body: JSON.stringify({ bugids: missing, cache_only: true, include_error_mapping: false }),
           signal: ctrl.signal,
         });
         if (ctrl.signal.aborted || seq !== this.cacheReqSeq) return;
-        const timeMap = {} as Record<string, boolean>;
+        const timeMap: Record<string, boolean> = {};
         (result.data?.rows || []).forEach((r: any) => {
           timeMap[r.bugid] = !!r.current_time;
         });
-        this.rows = this.rows.map((r: any) => ({ ...r, has_cloud_cache: !!timeMap[r.key] }));
+        const stamp = Date.now();
+        for (const key of missing) {
+          const has = timeMap[key] === true;
+          cachedMap[key] = has;
+          this.cloudCacheMap[key] = { has, ts: stamp };
+        }
+        this.rows = this.rows.map((r: any) => ({ ...r, has_cloud_cache: cachedMap[r.key] === true }));
         this.cacheLoaded = true;
       } catch (e) {
         // 缓存检查失败/被新查询打断不阻塞主流程
