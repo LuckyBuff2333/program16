@@ -31,7 +31,7 @@
             <el-button size="small" type="success" :loading="customDateBugLoading" @click="queryCustomDateBugs">时间段查询</el-button>
             <el-divider direction="vertical" style="margin:0 4px"></el-divider>
             <el-checkbox v-model="filterAiPreliminary" size="small">过滤AI初步分析结果</el-checkbox>
-            <el-checkbox v-model="filterCloudCache" size="small">云端已有缓存</el-checkbox>
+            <el-checkbox v-model="filterCloudCache" size="small" @change="onFilterCloudCacheChange">云端已有缓存</el-checkbox>
           </div>
         </el-card>
 
@@ -42,7 +42,7 @@
               <el-tag type="info" size="small">总数 <b>{{ rows.length }}</b></el-tag>
               <el-tag type="warning" size="small">待执行 <b>{{ pendingCount }}</b></el-tag>
               <el-tag type="success" size="small">已分析 <b>{{ analyzedCount }}</b></el-tag>
-              <el-tag type="info" size="small">有缓存 <b>{{ cloudCacheCount }}</b></el-tag>
+              <el-tag type="info" size="small">有缓存 <b>{{ cacheLoaded ? cloudCacheCount : '-' }}</b></el-tag>
               <span v-if="cacheLoading" class="cache-spinner" title="正在检查云端缓存"></span>
               <el-tag v-if="errors.length" type="danger" size="small">失败 {{ errors.length }}</el-tag>
             </div>
@@ -70,7 +70,8 @@
             <el-table-column prop="created" label="创建日期" width="120" sortable></el-table-column>
             <el-table-column prop="has_cloud_cache" label="云端缓存" width="90" align="center" sortable>
               <template #default="{ row }">
-                <el-tag :type="row.has_cloud_cache ? 'success' : 'info'" size="small">{{ row.has_cloud_cache ? '有' : '无' }}</el-tag>
+                <el-tag v-if="cacheLoaded" :type="row.has_cloud_cache ? 'success' : 'info'" size="small">{{ row.has_cloud_cache ? '有' : '无' }}</el-tag>
+                <span v-else style="color:#c0c4cc">—</span>
               </template>
             </el-table-column>
             <el-table-column prop="has_ai_preliminary" label="AI初步" width="80" align="center" sortable>
@@ -200,6 +201,9 @@ export default {
       filterAiPreliminary: true,
       filterCloudCache: false,
       cacheLoading: false,
+      cacheLoaded: false,
+      cacheAbortCtrl: null as AbortController | null,
+      cacheReqSeq: 0,
       rows: [] as any[],
       errors: [] as any[],
       mode: 'keys',
@@ -221,7 +225,7 @@ export default {
       let r = this.rows;
       if (this.filterAiPreliminary) r = r.filter((x: any) => !x.has_ai_preliminary);
       // 云端缓存只看“待执行”部分：已分析的不再进入缓存筛选
-      if (this.filterCloudCache) r = r.filter((x: any) => !x.has_ai_preliminary && x.has_cloud_cache);
+      if (this.filterCloudCache && this.cacheLoaded) r = r.filter((x: any) => !x.has_ai_preliminary && x.has_cloud_cache);
       return r;
     },
     analyzedCount() {
@@ -231,9 +235,10 @@ export default {
       return this.rows.length - this.analyzedCount;
     },
     cloudCacheCount() {
-      // 勾选时只看当前待执行；取消勾选后恢复全部缓存数量
+      // 只有勾选并真正加载完缓存后才有意义
+      if (!this.filterCloudCache || !this.cacheLoaded) return 0;
       return this.rows.filter((r: any) =>
-        r.has_cloud_cache && (!this.filterCloudCache || !r.has_ai_preliminary)).length;
+        r.has_cloud_cache && !r.has_ai_preliminary).length;
     },
     // 表格查询 computed
     tblDisplayedRows() {
@@ -306,6 +311,7 @@ export default {
       const q = this.query.trim();
       if (!q) return ElMessage.warning('请输入 Jira 号或 JQL');
       if (!this.checkLookupCooldown('lookup')) return;
+      this.abortCloudCache();
       this.loading = true; this.queried = true; this.rows = []; this.errors = [];
       try {
         const result = await api('/api/test/jira_lookup', { method: 'POST', body: JSON.stringify({ query: q }) });
@@ -320,7 +326,7 @@ export default {
         ElMessage.error('查询失败: ' + e.message);
       } finally {
         this.loading = false;
-        await this.enrichWithCloudCache();
+        if (this.filterCloudCache) await this.enrichWithCloudCache();
       }
     },
     async queryTodayNewBugs() {
@@ -328,6 +334,7 @@ export default {
       const jql = 'created >= startOfDay() AND issuetype = "bug" AND project = VCS_Info4.0_High_Platform_PATAC_Jira';
       this.query = jql;
       this.todayBugLoading = true;
+      this.abortCloudCache();
       this.loading = true; this.queried = true; this.rows = []; this.errors = [];
       try {
         const result = await api('/api/test/jira_lookup', { method: 'POST', body: JSON.stringify({ query: jql }) });
@@ -342,7 +349,7 @@ export default {
       } finally {
         this.loading = false;
         this.todayBugLoading = false;
-        await this.enrichWithCloudCache();
+        if (this.filterCloudCache) await this.enrichWithCloudCache();
       }
     },
     async queryYesterdayNewBugs() {
@@ -350,6 +357,7 @@ export default {
       const jql = 'created >= startOfDay("-1d") AND created <= endOfDay("-1d") AND issuetype = "bug" AND project = VCS_Info4.0_High_Platform_PATAC_Jira';
       this.query = jql;
       this.yesterdayBugLoading = true;
+      this.abortCloudCache();
       this.loading = true; this.queried = true; this.rows = []; this.errors = [];
       try {
         const result = await api('/api/test/jira_lookup', { method: 'POST', body: JSON.stringify({ query: jql }) });
@@ -364,7 +372,7 @@ export default {
       } finally {
         this.loading = false;
         this.yesterdayBugLoading = false;
-        await this.enrichWithCloudCache();
+        if (this.filterCloudCache) await this.enrichWithCloudCache();
       }
     },
     weekStartDate() {
@@ -381,6 +389,7 @@ export default {
       const jql = `created >= "${this.weekStartDate()}" AND issuetype = "bug" AND project = VCS_Info4.0_High_Platform_PATAC_Jira`;
       this.query = jql;
       this.weekBugLoading = true;
+      this.abortCloudCache();
       this.loading = true; this.queried = true; this.rows = []; this.errors = [];
       try {
         const result = await api('/api/test/jira_lookup', { method: 'POST', body: JSON.stringify({ query: jql }) });
@@ -395,7 +404,7 @@ export default {
       } finally {
         this.loading = false;
         this.weekBugLoading = false;
-        await this.enrichWithCloudCache();
+        if (this.filterCloudCache) await this.enrichWithCloudCache();
       }
     },
     async queryLastWeekNewBugs() {
@@ -403,6 +412,7 @@ export default {
       const jql = 'created >= startOfWeek(-1) AND created < startOfWeek() AND issuetype = "bug" AND project = VCS_Info4.0_High_Platform_PATAC_Jira';
       this.query = jql;
       this.lastWeekBugLoading = true;
+      this.abortCloudCache();
       this.loading = true; this.queried = true; this.rows = []; this.errors = [];
       try {
         const result = await api('/api/test/jira_lookup', { method: 'POST', body: JSON.stringify({ query: jql }) });
@@ -417,7 +427,7 @@ export default {
       } finally {
         this.loading = false;
         this.lastWeekBugLoading = false;
-        await this.enrichWithCloudCache();
+        if (this.filterCloudCache) await this.enrichWithCloudCache();
       }
     },
     async queryCustomDateBugs() {
@@ -435,6 +445,7 @@ export default {
       const jql = `created >= "${toSlash(start)}" AND created < "${endExclusive}" AND issuetype = "bug" AND project = VCS_Info4.0_High_Platform_PATAC_Jira`;
       this.query = jql;
       this.customDateBugLoading = true;
+      this.abortCloudCache();
       this.loading = true; this.queried = true; this.rows = []; this.errors = [];
       try {
         const result = await api('/api/test/jira_lookup', { method: 'POST', body: JSON.stringify({ query: jql }) });
@@ -450,26 +461,53 @@ export default {
       } finally {
         this.loading = false;
         this.customDateBugLoading = false;
-        await this.enrichWithCloudCache();
+        if (this.filterCloudCache) await this.enrichWithCloudCache();
+      }
+    },
+    abortCloudCache() {
+      this.cacheReqSeq += 1;
+      if (this.cacheAbortCtrl) {
+        try { this.cacheAbortCtrl.abort(); } catch { /* ignore */ }
+      }
+      this.cacheAbortCtrl = null;
+      this.cacheLoading = false;
+      this.cacheLoaded = false;
+    },
+    onFilterCloudCacheChange(checked: boolean) {
+      if (checked && this.rows.length) {
+        this.enrichWithCloudCache();
+      } else if (!checked) {
+        this.abortCloudCache();
       }
     },
     async enrichWithCloudCache() {
-      if (!this.rows.length) return;
+      if (!this.rows.length || !this.filterCloudCache) return;
+      this.abortCloudCache();
+      const seq = this.cacheReqSeq;
+      const ctrl = new AbortController();
+      this.cacheAbortCtrl = ctrl;
       this.cacheLoading = true;
       try {
         const keys = this.rows.map((r: any) => r.key);
         const result = await api('/api/trigger_time/batch_read', {
-          method: 'POST', body: JSON.stringify({ bugids: keys, cache_only: true }),
+          method: 'POST',
+          body: JSON.stringify({ bugids: keys, cache_only: true, include_error_mapping: false }),
+          signal: ctrl.signal,
         });
+        if (ctrl.signal.aborted || seq !== this.cacheReqSeq) return;
         const timeMap = {} as Record<string, boolean>;
         (result.data?.rows || []).forEach((r: any) => {
           timeMap[r.bugid] = !!r.current_time;
         });
         this.rows = this.rows.map((r: any) => ({ ...r, has_cloud_cache: !!timeMap[r.key] }));
+        this.cacheLoaded = true;
       } catch (e) {
-        // 缓存检查失败不阻塞主流程
+        // 缓存检查失败/被新查询打断不阻塞主流程
       } finally {
-        this.cacheLoading = false;
+        if (seq === this.cacheReqSeq) {
+          this.cacheLoading = false;
+          this.cacheAbortCtrl = null;
+        }
       }
     },
     copyAllKeys() {
