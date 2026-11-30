@@ -42,7 +42,7 @@
               <el-tag type="info" size="small">总数 <b>{{ rows.length }}</b></el-tag>
               <el-tag type="warning" size="small">待执行 <b>{{ pendingCount }}</b></el-tag>
               <el-tag type="success" size="small">已分析 <b>{{ analyzedCount }}</b></el-tag>
-              <el-tag type="info" size="small">有缓存 <b>{{ cacheLoaded ? cloudCacheCount : '-' }}</b></el-tag>
+              <el-tag v-if="cacheLoaded" type="info" size="small">有缓存 <b>{{ cloudCacheCount }}</b></el-tag>
               <span v-if="cacheLoading" class="cache-spinner" title="正在检查云端缓存"></span>
               <el-tag v-if="errors.length" type="danger" size="small">失败 {{ errors.length }}</el-tag>
             </div>
