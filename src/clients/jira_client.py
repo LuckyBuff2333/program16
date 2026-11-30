@@ -1200,7 +1200,8 @@ def _extract_trigger_time_with_capture_guard(issue: dict, return_source: bool = 
     """提取触发时间（在原有文本/字段/附件逻辑外增加方向校验）
 
     事件必然发生在日志抓包之前，所以文本/字段提取到的时间如果**晚于抓包时间 5 分钟以上**，
-    说明抓到的是别的时间（隔天、隔小时），改为用日志附件名时间兜底；兜底不可用时返回空。
+    说明抓到的是别的时间（隔天、隔小时），改为探测压缩包内所有 main 文件名时间做命中对比；
+    兜底不可用时返回空。
     """
     def _ret(time_str, source_label):
         return (time_str, source_label) if return_source else time_str
@@ -1224,11 +1225,23 @@ def _extract_trigger_time_with_capture_guard(issue: dict, return_source: bool = 
     logger.warning("提取时间 %s 晚于日志抓包时间 %s，判定不可信", time_str, cap)
     if skip_attachment:
         return _ret("", "rejected_after_capture")
-    fallback = extract_attachment_time(issue)
-    fb = _parse_datetime_string(str(fallback)) if fallback else None
-    if fb and (fb[1] - cap).total_seconds() <= 300:
-        logger.info("改用日志附件名时间兜底: %s", fallback)
-        return _ret(fallback, "附件名(抓包时间兜底)")
+    # 不再用 gmlogger 文件名直接兜底，改为探测压缩包内所有 main 文件名时间做命中对比
+    try:
+        from src.services.server_legacy import _probe_archive_main_times
+        main_times = _probe_archive_main_times(issue)
+        if main_times:
+            # 从 main 时间中选与提取时间时分最接近的
+            best = min(main_times, key=lambda d: abs(
+                (d.hour * 3600 + d.minute * 60 + d.second) -
+                (parsed[1].hour * 3600 + parsed[1].minute * 60 + parsed[1].second)))
+            diff = abs((best.hour * 3600 + best.minute * 60 + best.second) -
+                       (parsed[1].hour * 3600 + parsed[1].minute * 60 + parsed[1].second))
+            if diff <= 300:  # 5分钟内
+                result = best.strftime("%Y-%m-%d %H:%M:%S")
+                logger.info("改用压缩包内 main 文件名时间兜底: %s（差%d秒）", result, diff)
+                return _ret(result, "main文件名(抓包时间兜底)")
+    except Exception as e:
+        logger.warning("压缩包内 main 文件名时间探测失败: %s", e)
     return _ret("", "rejected_after_capture")
 
 

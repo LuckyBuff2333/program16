@@ -132,58 +132,30 @@ def _probe_archive_times(attachments, headers, timeout, bugid):
 
 
 def _process_case(bugid, old_val, correct_val, headers, timeout):
-    """处理单条 Jira，返回 (bugid, old_val, correct_val, best_time, status)"""
+    """处理单条 Jira，返回 (bugid, old_val, correct_val, best_time, status)
+
+    使用最新提取逻辑：extract_trigger_time_from_issue（含抓包校验+main文件名兜底）
+    """
     from src.clients import jira_client as _jc
-    from src.services.server_legacy import (
-        _diag_extract_time_from_video, _diag_extract_time_from_images,
-        _diag_gmlogger_times, _has_log_attachments,
-    )
     try:
         issue = _jc.fetch_issue(bugid)
         attachments = (issue.get("fields") or {}).get("attachment") or []
 
-        if not _has_log_attachments(attachments):
-            return (bugid, old_val, correct_val, "", "无日志附件")
-
-        # 1. 探测压缩包获取权威时间
-        _inner_times = _probe_archive_times(attachments, headers, timeout, bugid)
-        ref_pool = list(_inner_times)  # (str, datetime) 元组格式
-        if not ref_pool:
-            return (bugid, old_val, correct_val, "", "无权威时间")
-
-        # 2. 视频 OCR 提取
-        gm_times = _diag_gmlogger_times(attachments)
-        gm_dates_for_video = [(dt.year, dt.month, dt.day) for _, dt in gm_times] if gm_times else []
-        gm_ref_dt_for_video = gm_times[0][1] if gm_times else None
-
-        video_time = ""
-        if headers:
-            _vid_result, _ = _diag_extract_time_from_video(
-                issue, headers, timeout, gm_dates_for_video, ref_pool,
-                gm_ref_dt_for_video, gm_times)
-            if _vid_result:
-                video_time = _vid_result
-
-        # 3. 图片 OCR 提取
-        img_time_str = ""
-        if headers:
-            img_time_str, _ = _diag_extract_time_from_images(issue, headers, timeout, bugid)
-
-        # 4. 文本提取（评论/描述）
-        text_time = ""
+        # 直接使用最新提取逻辑（已包含抓包校验和main文件名兜底）
+        best_time = ""
+        source = ""
         try:
-            text_time = _jc.extract_trigger_time_from_issue(issue, skip_attachment=True)
-        except Exception:
-            pass
-
-        # 5. 取最佳时间（优先视频，其次图片，最后文本）
-        best_time = video_time or img_time_str or text_time
-        source = "视频OCR" if video_time else ("图片OCR" if img_time_str else ("文本" if text_time else "无"))
+            tt, src = _jc.extract_trigger_time_from_issue(issue, return_source=True)
+            if tt:
+                best_time = tt
+                source = src or "未知"
+        except Exception as e:
+            logger.warning("[%s] 提取异常: %s", bugid, e)
 
         if not best_time:
             return (bugid, old_val, correct_val, "", "未提取")
 
-        # 6. 对比正确值
+        # 对比正确值
         is_no_time = (correct_val == "1970-01-01 08:00:00")
         if is_no_time:
             diff_new = 99999

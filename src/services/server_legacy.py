@@ -5120,6 +5120,29 @@ def _check_archives_corrupted(gm_probe_result: dict, attachments: list) -> bool:
     return has_archive
 
 
+def _probe_archive_main_times(issue: dict) -> list:
+    """探测压缩包内所有 main 文件名的时间，返回 datetime 列表
+
+    供 _extract_trigger_time_with_capture_guard 在被抓包校验拒绝后使用。
+    :return: [datetime, ...] 或 []
+    """
+    try:
+        from src.clients import jira_client as _jc
+        fields = issue.get("fields") or {}
+        attachments = fields.get("attachment") or []
+        bugid = str(issue.get("key") or "")
+        headers, timeout = _jira_att_auth()
+        gm_probe = _diag_gmlogger_main_times(
+            attachments, headers, timeout, bugid,
+            include_non_gmlogger=True)
+        if gm_probe.get("status") == "ok":
+            main_times = gm_probe.get("main_times") or []
+            return [dt for _, dt in main_times]
+    except Exception as e:
+        logger.warning("_probe_archive_main_times 异常: %s", e)
+    return []
+
+
 def _diag_gmlogger_main_times(attachments: list, headers: dict, timeout: int, bugid: str = "", include_non_gmlogger: bool = False,
                               ignore_archive_limit: bool = False, force_full: bool = False) -> dict:
     """下载 gmlogger 压缩包（支持 .001/.002 分卷合并），查找包内 main 相关 log 文件并提取时间
@@ -7624,7 +7647,7 @@ def _diag_extract_time_from_video_simple_impl(issue: dict, stop_event=None,
                 logger.info("视频兜底提取(%s)：时分命中 %s，用参考日期拼成 %s",
                             bugid, best_partial, _full.strftime("%Y-%m-%d %H:%M:%S"))
                 return _full.strftime("%Y-%m-%d %H:%M:%S")
-    logger.info("视频兜底提取(%s)：所有视频封面及前6帧均未识别到时间", bugid)
+    logger.info("视频兜底提取(%s)：所有视频扫描帧（0-2s/7-8s）均未识别到时间", bugid)
     _timestudy_update_ctx(bugid, error_type="ocr_no_time_pattern", error_detail="所有视频OCR均未识别到时间")
     _timestudy_trace(bugid, "ocr:no_pattern")
     return ""
