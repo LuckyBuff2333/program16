@@ -341,6 +341,29 @@ _task_overview_lock = threading.Lock()
 _TASK_OVERVIEW_TTL = 120  # 今天：2 分钟
 _TASK_OVERVIEW_HISTORY_TTL = 72 * 3600  # 历史日期：72 小时，查询时滑动续期
 
+# 数据沉淀「错误类型」英文枚举 → 任务总览中文展示
+_TASK_ERROR_TYPE_CN = {
+    "TIME_FILTER_EMPTY": "触发时间问题",
+    "NO_LOG_ATTACHMENT": "无日志附件",
+    "EXTRACTION_NO_LOG": "无日志附件",
+    "ATTACHMENT_INCOMPLETE": "日志不全",
+    "LLM_CALL_FAILED": "模型调用失败",
+    "JIRA_API_ERROR": "JIRA接口异常",
+    "UNEXPECTED_ERROR": "未知异常",
+    "TASK_TIMEOUT": "任务超时",
+    "TASK_CANCELLED": "人工取消",
+    "ANALYSIS_PARTIAL": "分析不完整",
+    "NETWORK_ERROR": "网络异常",
+    "NETWORK_TIMEOUT": "网络超时",
+}
+
+
+def _task_error_type_cn(value: str) -> str:
+    code = str(value or "").strip()
+    if not code:
+        return ""
+    return _TASK_ERROR_TYPE_CN.get(code.upper(), code)
+
 
 @router.get("/api/report/audit_failed", response_model=ApiResponse)
 def report_audit_failed():
@@ -1066,6 +1089,7 @@ def dashboard_task_overview(
                         "done_time": _bt(fields.get("分析开始时间", "")).strip(),
                         "duration": _bt(fields.get("分析耗时", "")).strip(),
                         "error_info": (_bt(fields.get("错误信息", "")) or "")[:120],
+                        "error_type": _task_error_type_cn(_bt(fields.get("错误类型", ""))),
                         "human_review": _bt(fields.get("人工审核结果", "")).strip(),
                     })
         except Exception as e:
@@ -1098,6 +1122,7 @@ def dashboard_task_overview(
             total_rows.append({**base, "status": "分析完成"})
             if exec_info["exec_ok"]:
                 retry_rows.append({**base, "done_time": latest["done_time"],
+                                   "error_type": latest["error_type"],
                                    "human_review": latest["human_review"]})
             else:
                 investigate_rows.append({**base, "done_time": latest["done_time"],

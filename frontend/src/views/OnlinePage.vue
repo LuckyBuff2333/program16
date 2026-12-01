@@ -90,10 +90,10 @@
             <el-table-column prop="done_time" label="分析开始时间" width="180" />
             <el-table-column prop="error_info" label="错误信息" min-width="260" show-overflow-tooltip />
           </template>
-          <!-- 待重试：分析开始时间、人工审核结果 -->
+          <!-- 待重试：分析开始时间、错误类型 -->
           <template v-else-if="activeCat === 'retry'">
             <el-table-column prop="done_time" label="分析开始时间" width="180" />
-            <el-table-column prop="human_review" label="人工审核结果" min-width="200" show-overflow-tooltip />
+            <el-table-column prop="error_type" label="错误类型" min-width="200" show-overflow-tooltip />
           </template>
         </el-table>
       </div>
