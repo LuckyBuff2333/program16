@@ -1038,7 +1038,7 @@ def dashboard_task_overview(
                 continue
             result = (row.get("执行结果") or "").strip()
             jira_exec[jid] = {
-                "exec_ok": result not in ("失败", ""),
+                "exec_ok": result == "成功",
                 "exec_time": (row.get("执行时间") or "").strip(),
                 "trigger_time": (row.get("触发时间") or "").strip(),
             }
@@ -1046,6 +1046,7 @@ def dashboard_task_overview(
     # ── 2. 查多维表格建立分析结果映射（含完成时间/耗时/错误/人工审核） ──
     _t2 = time.time()
     bt_map = {}  # {jira_id: [{result, done_time, duration, error_info, human_review}, ...]}
+    _main_table_ok = True
     if all_ids:
         try:
             from src.clients import feishu_client
@@ -1068,19 +1069,22 @@ def dashboard_task_overview(
                         "human_review": _bt(fields.get("人工审核结果", "")).strip(),
                     })
         except Exception as e:
+            _main_table_ok = False
             logger.warning("任务总览-多维表格查询失败: %s", e)
     _timing["main_table_sec"] = round(time.time() - _t2, 2)
     # ── 3. 分类统计（时间匹配：只取本次执行后的分析记录） ──
+    from datetime import timedelta
+    next_date = (datetime.strptime(date_str, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
     total_rows, success_rows, analyzing_rows, investigate_rows, retry_rows = [], [], [], [], []
     for jid in all_ids:
         exec_info = jira_exec[jid]
         exec_time = exec_info["exec_time"]
         recs = bt_map.get(jid, [])
-        # 按分析开始时间筛选：只取执行时间之后的记录
+        # 按分析开始时间筛选：只取执行时间之后的记录，不再回退到执行前旧记录
         matched = [r for r in recs if r["done_time"] and r["done_time"] >= exec_time] if exec_time else recs
-        if not matched:
-            matched = recs  # 回退到全部记录
-        # 取最新一条
+        # 当天执行成功但当天无记录：再检查次日的分析记录
+        if not matched and exec_info["exec_ok"] and recs:
+            matched = [r for r in recs if (r["done_time"] or "")[:10] == next_date]
         latest = None
         if matched:
             matched.sort(key=lambda r: r["done_time"] or "")
@@ -1090,15 +1094,22 @@ def dashboard_task_overview(
         if latest and latest["result"] == "成功":
             success_rows.append({**base, "duration": latest["duration"]})
             total_rows.append({**base, "status": "分析完成"})
-        elif not recs:
-            total_rows.append({**base, "status": "分析中"})
-            analyzing_rows.append({**base, "exec_time": exec_info["exec_time"], "trigger_time": exec_info["trigger_time"]})
+        elif latest:
+            total_rows.append({**base, "status": "分析完成"})
+            if exec_info["exec_ok"]:
+                retry_rows.append({**base, "done_time": latest["done_time"],
+                                   "human_review": latest["human_review"]})
+            else:
+                investigate_rows.append({**base, "done_time": latest["done_time"],
+                                         "error_info": latest["error_info"]})
         elif exec_info["exec_ok"]:
-            total_rows.append({**base, "status": "分析完成" if recs else "分析中"})
-            retry_rows.append({**base, "done_time": latest["done_time"] if latest else "", "human_review": latest["human_review"] if latest else ""})
+            # 当天和次日都没有该 Jira 的数据沉淀记录，才算分析中
+            total_rows.append({**base, "status": "分析中"})
+            analyzing_rows.append({**base, "exec_time": exec_info["exec_time"],
+                                    "trigger_time": exec_info["trigger_time"]})
         else:
-            total_rows.append({**base, "status": "分析完成" if recs else "分析中"})
-            investigate_rows.append({**base, "done_time": latest["done_time"] if latest else "", "error_info": latest["error_info"] if latest else ""})
+            total_rows.append({**base, "status": "分析完成"})
+            investigate_rows.append({**base, "done_time": "", "error_info": ""})
     _timing["classify_sec"] = round(time.time() - _t2 - _timing.get("main_table_sec", 0), 2)
     result = {
         "total": len(all_ids),
@@ -1110,8 +1121,14 @@ def dashboard_task_overview(
         "_timing": _timing,
     }
     _timing["total_sec"] = round(time.time() - _t_total, 2)
-    with _task_overview_lock:
-        _task_overview_cache[date_str] = {"ts": time.time(), "data": result}
+    # 主表查询失败时结果不可信，不写入任务总览缓存，避免错误结果被缓存 72 小时
+    if _main_table_ok:
+        with _task_overview_lock:
+            _task_overview_cache[date_str] = {"ts": time.time(), "data": result}
+    else:
+        # 失败时同时清掉该日期旧缓存，避免下一次继续返回不可信结果
+        with _task_overview_lock:
+            _task_overview_cache.pop(date_str, None)
     logger.info("任务总览: %s, 总数=%d 成功=%d 分析中=%d 待办=%d 待重试=%d",
                 date_str, len(all_ids), len(success_rows),
                 len(analyzing_rows), len(investigate_rows), len(retry_rows))
