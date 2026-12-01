@@ -338,7 +338,8 @@ def _save_batch_detail_cloud(date_str: str, batch: str, data: dict) -> None:
 # ── 任务总览缓存（按日期，120 秒 TTL）──
 _task_overview_cache = {}  # {date_str: {"ts": float, "data": dict}}
 _task_overview_lock = threading.Lock()
-_TASK_OVERVIEW_TTL = 120
+_TASK_OVERVIEW_TTL = 120  # 今天：2 分钟
+_TASK_OVERVIEW_HISTORY_TTL = 72 * 3600  # 历史日期：72 小时，查询时滑动续期
 
 
 @router.get("/api/report/audit_failed", response_model=ApiResponse)
@@ -1004,7 +1005,11 @@ def dashboard_task_overview(
     if not force:
         with _task_overview_lock:
             cached = _task_overview_cache.get(date_str)
-            if cached and time.time() - cached["ts"] < _TASK_OVERVIEW_TTL:
+            _now = time.time()
+            _ttl = _TASK_OVERVIEW_TTL if date_str == datetime.now().strftime("%Y-%m-%d") else _TASK_OVERVIEW_HISTORY_TTL
+            if cached and _now - cached["ts"] < _ttl:
+                # 历史日期按“最后一次查询时间”滑动续期 72 小时
+                cached["ts"] = _now
                 return _ok(cached["data"])
     # ── 1. 收集今日所有去重 Jira 号：内存缓存 → 云端 JSON → 原始文档 ──
     _t1 = time.time()

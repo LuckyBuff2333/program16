@@ -620,7 +620,7 @@ export default {
       if (val) {
         this.toMode = 'custom';
         this.activeCat = '';
-        this.loadTaskOverview(true);
+        this.loadTaskOverview(false);
       }
     },
     selectCategory(cat: string) {
