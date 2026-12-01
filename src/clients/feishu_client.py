@@ -476,11 +476,12 @@ def _paginate_get(url: str, headers: dict, params: dict,
                     _err_code = resp.json().get("code", 0)
                 except Exception:
                     _err_code = 0
-                if _err_code == 99991400:
+                if _err_code in (99991400, 1254290) and server_retry_count < 3:
                     # 频率限制：等待后重试，不刷新 token
                     server_retry_count += 1
                     wait = 2 * server_retry_count
-                    logger.info("%s: 触发频率限制，等待 %ds 后重试", log_msg, wait)
+                    logger.info("%s: 触发频率限制(code=%s)，等待 %ds 后重试",
+                                log_msg, _err_code, wait)
                     time.sleep(wait)
                     continue
                 if _err_code == 1254607:
@@ -524,15 +525,16 @@ def _paginate_get(url: str, headers: dict, params: dict,
             except Exception:
                 err_code = 0
                 err_detail = f"HTTP {resp.status_code}: {resp.text[:300]}"
-            # 频率限制(99991400)：自动等待重试
-            if err_code == 99991400 and server_retry_count < 3:
+            # 频率限制(99991400/1254290)：自动等待重试
+            if err_code in (99991400, 1254290) and server_retry_count < 3:
                 server_retry_count += 1
                 wait = 2 * server_retry_count  # 2s, 4s, 6s
-                logger.info("%s: 触发频率限制，等待 %ds 后重试", log_msg, wait)
+                logger.info("%s: 触发频率限制(code=%s)，等待 %ds 后重试",
+                            log_msg, err_code, wait)
                 time.sleep(wait)
                 continue
             # 真正的认证失败才提示重新授权（排除限流和数据未就绪）
-            if resp.status_code in (401, 403) or (resp.status_code == 400 and err_code not in (99991400, 1254607)):
+            if resp.status_code in (401, 403) or (resp.status_code == 400 and err_code not in (99991400, 1254290, 1254607)):
                 err_detail += "，请重新授权飞书应用（Web 页面点击「重新授权飞书」按钮）"
             raise ValueError(f"{log_msg}: {err_detail}")
         data = resp.json()
