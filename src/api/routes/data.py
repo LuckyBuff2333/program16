@@ -1,7 +1,8 @@
 """数据管理路由：历史批次查询、云端同步、Jira 聚合"""
 import os
 import re
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Request, Query
 
@@ -228,14 +229,20 @@ def data_history_jira(
         batch_exec_times.append(exec_time)
     if any(batch_exec_times):
         logger.info("多批次过滤时间: %s", batch_exec_times)
-    # 遍历所有批次文档，收集 Jira 列表
+    # 遍历所有批次文档，收集 Jira 列表（并行读取文档，减少串行等待）
     jira_list = []
     jira_seen = set()  # 跨批次去重
-    for i, tk in enumerate(tokens):
+    def _fetch_md(tk):
         try:
-            md = feishu_client.fetch_docx_as_markdown(tk)
+            return feishu_client.fetch_docx_as_markdown(tk)
         except Exception as e:
             logger.warning("读取云端批次文档 %s 失败: %s", tk, e)
+            return ""
+    with ThreadPoolExecutor(max_workers=3) as _pool:
+        _docs = list(_pool.map(_fetch_md, tokens))
+    for i, tk in enumerate(tokens):
+        md = _docs[i] if i < len(_docs) else ""
+        if not md:
             continue
         batch_rows = _parse_markdown_batch_table(md)
         exec_time = batch_exec_times[i] if i < len(batch_exec_times) else ""
@@ -264,7 +271,16 @@ def data_history_jira(
     success_keys = set()
     if app_token and table_id:
         try:
-            records = feishu_client.list_bitable_records(app_token, table_id)
+            # 与任务总览共用缓存；有批次执行时间时只拉取涉及日期，避免全表分页
+            from src.api.routes.report import _get_main_table_records, _get_main_table_records_for_range
+            valid_times = [t for t in batch_exec_times if t]
+            if valid_times:
+                start_date = min(valid_times)[:10]
+                latest_date = max(valid_times)[:10]
+                end_date = (datetime.strptime(latest_date, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+                records = _get_main_table_records_for_range(start_date, end_date)
+            else:
+                records = _get_main_table_records()
             for rec in records:
                 fields = rec.get("fields", {})
                 jira_key = _bitable_text(fields.get(bugid_field, ""))

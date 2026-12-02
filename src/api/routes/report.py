@@ -32,14 +32,55 @@ _cloud_data_hash = {}  # {key: hash} 记录上次保存的数据哈希，未变�
 # ── 主表全量记录缓存（避免 5 处重复拉取 6000+ 条）──
 _main_table_cache = {}  # {"ts": float, "data": list, "app_table": str}
 _main_table_lock = threading.Lock()
-_MAIN_TABLE_TTL = 120  # 2 分钟
+_MAIN_TABLE_TTL = 600  # 10 分钟；大表全量刷新成本高，减少重复拉取
+
+# 按日期下界查询的缓存：只拉当天及之后的数据，避免全表 1.3 万条
+_date_table_cache = {}  # {(start_date, end_date): {"ts": float, "data": list}}
+_date_table_lock = threading.Lock()
+_DATE_TABLE_TTL = 600
+
+
+def _get_main_table_records_for_range(start_date: str, end_date: str) -> list:
+    """按分析开始时间查询指定日期区间，减少 Bitable 分页量。"""
+    from src.clients import feishu_client
+    cfg = load_config().get("feishu_bitable", {})
+    app_token = cfg.get("app_token", "")
+    table_id = cfg.get("table_id", "")
+    if not app_token or not table_id:
+        return []
+    key = (start_date, end_date)
+    now = time.time()
+    with _date_table_lock:
+        cached = _date_table_cache.get(key)
+        if cached and now - cached["ts"] < _DATE_TABLE_TTL:
+            return cached["data"]
+    expr = f'CurrentValue.[分析开始时间] >= "{start_date} 00:00:00"'
+    try:
+        records = feishu_client.list_bitable_records(
+            app_token, table_id, filter_expr=expr, timeout=25,
+            max_network_retries=1, deadline_seconds=60)
+        # 过滤字段为文本日期；服务端只做下界，本地再截掉区间外记录
+        records = [r for r in records
+                   if (str((r.get("fields") or {}).get("分析开始时间", ""))[:10] <= end_date)]
+        with _date_table_lock:
+            _date_table_cache[key] = {"ts": time.time(), "data": records}
+        logger.info("主表日期区间缓存已刷新: %s~%s, %d 条", start_date, end_date, len(records))
+        return records
+    except Exception as e:
+        logger.warning("主表日期区间查询失败(%s~%s): %s", start_date, end_date, e)
+        # 失败时优先使用同一区间旧缓存，其次退回全量过期缓存
+        with _date_table_lock:
+            cached = _date_table_cache.get(key)
+            if cached:
+                return cached["data"]
+        return _get_main_table_records()
 
 
 def _get_main_table_records(force: bool = False) -> list:
     """获取主表全量记录（共享缓存 + 请求合并，防止并发重复拉取）
 
     :param force: 强制刷新缓存
-    :return: 记录列表，失败返回 []
+    :return: 记录列表，失败返回 [] 或过期缓存
     """
     from src.clients import feishu_client
     cfg = load_config().get("feishu_bitable", {})
@@ -53,15 +94,26 @@ def _get_main_table_records(force: bool = False) -> list:
         cached = _main_table_cache.get(cache_key)
         if cached and time.time() - cached["ts"] < _MAIN_TABLE_TTL:
             return cached["data"]
-    # 慢路径：加锁，防止并发请求同时拉取
-    with _main_table_lock:
+    # 慢路径：加锁，防止并发请求同时拉取。只等 15 秒，避免接口无限排队。
+    acquired = _main_table_lock.acquire(timeout=15)
+    if not acquired:
+        stale = _main_table_cache.get(cache_key)
+        if stale:
+            logger.warning("主表刷新占用中，先返回过期缓存: %d 条（%ds 前）",
+                           len(stale["data"]), int(time.time() - stale["ts"]))
+            return stale["data"]
+        logger.warning("主表刷新占用中，且无可用缓存")
+        return []
+    try:
         # 双重检查：可能在等锁期间已被其他线程刷新
         if not force:
             cached = _main_table_cache.get(cache_key)
             if cached and time.time() - cached["ts"] < _MAIN_TABLE_TTL:
                 return cached["data"]
         try:
-            records = feishu_client.list_bitable_records(app_token, table_id, timeout=60)
+            records = feishu_client.list_bitable_records(
+                app_token, table_id, timeout=25, max_network_retries=1,
+                deadline_seconds=90)
             _main_table_cache[cache_key] = {
                 "ts": time.time(), "data": records, "app_table": cache_key,
             }
@@ -76,6 +128,8 @@ def _get_main_table_records(force: bool = False) -> list:
                             len(stale["data"]), int(time.time() - stale["ts"]))
                 return stale["data"]
             return []
+    finally:
+        _main_table_lock.release()
 
 
 # ── 批次详情缓存（内存 + 云端 JSON）──
@@ -338,7 +392,31 @@ def _save_batch_detail_cloud(date_str: str, batch: str, data: dict) -> None:
 # ── 任务总览缓存（按日期，120 秒 TTL）──
 _task_overview_cache = {}  # {date_str: {"ts": float, "data": dict}}
 _task_overview_lock = threading.Lock()
-_TASK_OVERVIEW_TTL = 120
+_TASK_OVERVIEW_TTL = 120  # 今天：2 分钟
+_TASK_OVERVIEW_HISTORY_TTL = 72 * 3600  # 历史日期：72 小时，查询时滑动续期
+
+# 数据沉淀「错误类型」英文枚举 → 任务总览中文展示
+_TASK_ERROR_TYPE_CN = {
+    "TIME_FILTER_EMPTY": "触发时间问题",
+    "NO_LOG_ATTACHMENT": "无日志附件",
+    "EXTRACTION_NO_LOG": "无日志附件",
+    "ATTACHMENT_INCOMPLETE": "日志不全",
+    "LLM_CALL_FAILED": "模型调用失败",
+    "JIRA_API_ERROR": "JIRA接口异常",
+    "UNEXPECTED_ERROR": "未知异常",
+    "TASK_TIMEOUT": "任务超时",
+    "TASK_CANCELLED": "人工取消",
+    "ANALYSIS_PARTIAL": "分析不完整",
+    "NETWORK_ERROR": "网络异常",
+    "NETWORK_TIMEOUT": "网络超时",
+}
+
+
+def _task_error_type_cn(value: str) -> str:
+    code = str(value or "").strip()
+    if not code:
+        return ""
+    return _TASK_ERROR_TYPE_CN.get(code.upper(), code)
 
 
 @router.get("/api/report/audit_failed", response_model=ApiResponse)
@@ -1004,10 +1082,19 @@ def dashboard_task_overview(
     if not force:
         with _task_overview_lock:
             cached = _task_overview_cache.get(date_str)
-            if cached and time.time() - cached["ts"] < _TASK_OVERVIEW_TTL:
+            _now = time.time()
+            _ttl = _TASK_OVERVIEW_TTL if date_str == datetime.now().strftime("%Y-%m-%d") else _TASK_OVERVIEW_HISTORY_TTL
+            if cached and _now - cached["ts"] < _ttl:
+                # 历史日期按“最后一次查询时间”滑动续期 72 小时
+                cached["ts"] = _now
                 return _ok(cached["data"])
     # ── 1. 收集今日所有去重 Jira 号：内存缓存 → 云端 JSON → 原始文档 ──
     _t1 = time.time()
+    from datetime import timedelta
+    next_date = (datetime.strptime(date_str, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+    # 主表日期查询与云端批次文档读取相互独立，提前并行启动，减少串行等待
+    _table_pool = ThreadPoolExecutor(max_workers=1)
+    _table_future = _table_pool.submit(_get_main_table_records_for_range, date_str, next_date)
     cloud_batches = None
     _timing["cloud_source"] = "memory_cache"
     with _dashboard_cache_lock:
@@ -1033,7 +1120,7 @@ def dashboard_task_overview(
                 continue
             result = (row.get("执行结果") or "").strip()
             jira_exec[jid] = {
-                "exec_ok": result not in ("失败", ""),
+                "exec_ok": result == "成功",
                 "exec_time": (row.get("执行时间") or "").strip(),
                 "trigger_time": (row.get("触发时间") or "").strip(),
             }
@@ -1041,6 +1128,7 @@ def dashboard_task_overview(
     # ── 2. 查多维表格建立分析结果映射（含完成时间/耗时/错误/人工审核） ──
     _t2 = time.time()
     bt_map = {}  # {jira_id: [{result, done_time, duration, error_info, human_review}, ...]}
+    _main_table_ok = True
     if all_ids:
         try:
             from src.clients import feishu_client
@@ -1048,7 +1136,8 @@ def dashboard_task_overview(
             app_token = cfg.get("app_token", "")
             table_id = cfg.get("table_id", "")
             bugid_field = cfg.get("bugid_field", "jira号")
-            records = _get_main_table_records()
+            # 与云端文档并行预取；这里只等待结果
+            records = _table_future.result()
             _timing["main_table_records"] = len(records)
             id_set = set(all_ids)
             for rec in records:
@@ -1060,9 +1149,11 @@ def dashboard_task_overview(
                         "done_time": _bt(fields.get("分析开始时间", "")).strip(),
                         "duration": _bt(fields.get("分析耗时", "")).strip(),
                         "error_info": (_bt(fields.get("错误信息", "")) or "")[:120],
+                        "error_type": _task_error_type_cn(_bt(fields.get("错误类型", ""))),
                         "human_review": _bt(fields.get("人工审核结果", "")).strip(),
                     })
         except Exception as e:
+            _main_table_ok = False
             logger.warning("任务总览-多维表格查询失败: %s", e)
     _timing["main_table_sec"] = round(time.time() - _t2, 2)
     # ── 3. 分类统计（时间匹配：只取本次执行后的分析记录） ──
@@ -1071,11 +1162,16 @@ def dashboard_task_overview(
         exec_info = jira_exec[jid]
         exec_time = exec_info["exec_time"]
         recs = bt_map.get(jid, [])
-        # 按分析开始时间筛选：只取执行时间之后的记录
-        matched = [r for r in recs if r["done_time"] and r["done_time"] >= exec_time] if exec_time else recs
-        if not matched:
-            matched = recs  # 回退到全部记录
-        # 取最新一条
+        # 当天记录优先；第二天只用于“当天无记录”时判断分析中/补分析
+        same_day = [r for r in recs
+                    if (r["done_time"] or "")[:10] == date_str
+                    and (not exec_time or r["done_time"] >= exec_time)]
+        if same_day:
+            matched = same_day
+        elif exec_info["exec_ok"]:
+            matched = [r for r in recs if (r["done_time"] or "")[:10] == next_date]
+        else:
+            matched = []
         latest = None
         if matched:
             matched.sort(key=lambda r: r["done_time"] or "")
@@ -1085,15 +1181,23 @@ def dashboard_task_overview(
         if latest and latest["result"] == "成功":
             success_rows.append({**base, "duration": latest["duration"]})
             total_rows.append({**base, "status": "分析完成"})
-        elif not recs:
-            total_rows.append({**base, "status": "分析中"})
-            analyzing_rows.append({**base, "exec_time": exec_info["exec_time"], "trigger_time": exec_info["trigger_time"]})
+        elif latest:
+            total_rows.append({**base, "status": "分析完成"})
+            if exec_info["exec_ok"]:
+                retry_rows.append({**base, "done_time": latest["done_time"],
+                                   "error_type": latest["error_type"],
+                                   "human_review": latest["human_review"]})
+            else:
+                investigate_rows.append({**base, "done_time": latest["done_time"],
+                                         "error_info": latest["error_info"]})
         elif exec_info["exec_ok"]:
-            total_rows.append({**base, "status": "分析完成" if recs else "分析中"})
-            retry_rows.append({**base, "done_time": latest["done_time"] if latest else "", "human_review": latest["human_review"] if latest else ""})
+            # 当天和次日都没有该 Jira 的数据沉淀记录，才算分析中
+            total_rows.append({**base, "status": "分析中"})
+            analyzing_rows.append({**base, "exec_time": exec_info["exec_time"],
+                                    "trigger_time": exec_info["trigger_time"]})
         else:
-            total_rows.append({**base, "status": "分析完成" if recs else "分析中"})
-            investigate_rows.append({**base, "done_time": latest["done_time"] if latest else "", "error_info": latest["error_info"] if latest else ""})
+            total_rows.append({**base, "status": "分析完成"})
+            investigate_rows.append({**base, "done_time": "", "error_info": ""})
     _timing["classify_sec"] = round(time.time() - _t2 - _timing.get("main_table_sec", 0), 2)
     result = {
         "total": len(all_ids),
@@ -1105,11 +1209,18 @@ def dashboard_task_overview(
         "_timing": _timing,
     }
     _timing["total_sec"] = round(time.time() - _t_total, 2)
-    with _task_overview_lock:
-        _task_overview_cache[date_str] = {"ts": time.time(), "data": result}
+    # 主表查询失败时结果不可信，不写入任务总览缓存，避免错误结果被缓存 72 小时
+    if _main_table_ok:
+        with _task_overview_lock:
+            _task_overview_cache[date_str] = {"ts": time.time(), "data": result}
+    else:
+        # 失败时同时清掉该日期旧缓存，避免下一次继续返回不可信结果
+        with _task_overview_lock:
+            _task_overview_cache.pop(date_str, None)
     logger.info("任务总览: %s, 总数=%d 成功=%d 分析中=%d 待办=%d 待重试=%d",
                 date_str, len(all_ids), len(success_rows),
                 len(analyzing_rows), len(investigate_rows), len(retry_rows))
+    _table_pool.shutdown(wait=False)
     return _ok(result)
 
 
