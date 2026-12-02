@@ -416,7 +416,8 @@ def _bitable_headers() -> dict:
 
 def _paginate_get(url: str, headers: dict, params: dict,
                    log_msg: str = "", retry_on_token_expire: bool = False,
-                   timeout: int = 30) -> list:
+                   timeout: int = 30, max_network_retries: int = 3,
+                   deadline_seconds: int = 0) -> list:
     """飞书 API 分页拉取通用辅助：自动翻页直到 has_more=False
 
     :param url: API 地址
@@ -425,6 +426,8 @@ def _paginate_get(url: str, headers: dict, params: dict,
     :param log_msg: 日志描述
     :param retry_on_token_expire: 遇到 token 过期错误码时自动刷新重试一次
     :param timeout: 单页请求超时秒数（默认 30，大表可调大）
+    :param max_network_retries: 网络错误最多重试次数（默认 3）
+    :param deadline_seconds: 整个分页过程的总时限，0 表示不限制
     :return: 所有页的 items 列表
     """
     all_items = []
@@ -441,6 +444,7 @@ def _paginate_get(url: str, headers: dict, params: dict,
     except Exception:
         pass
     _timeout_retry = 0  # 超时重试计数
+    _deadline = time.time() + deadline_seconds if deadline_seconds else 0
     # 网络错误重试策略：渐进增大超时和等待间隔，给飞书 API 恢复时间
     _retry_wait = [3, 8, 15]  # 秒：3s, 8s, 15s
     _retry_timeout_scale = [1.0, 1.5, 2.0]  # 超时倍数
@@ -449,12 +453,19 @@ def _paginate_get(url: str, headers: dict, params: dict,
             params["page_token"] = page_token
         # 网络重试时使用递增超时，避免持续短超时反复失败
         _cur_timeout = int(timeout * _retry_timeout_scale[min(_timeout_retry, len(_retry_timeout_scale) - 1)])
+        if _deadline:
+            _remaining = _deadline - time.time()
+            if _remaining <= 1:
+                raise TimeoutError(f"{log_msg}: 超过总时限 {deadline_seconds}s")
+            _cur_timeout = max(1, min(_cur_timeout, int(_remaining)))
         try:
             resp = httpx.get(url, headers=headers, params=params, timeout=_cur_timeout, verify=False)
         except httpx.TransportError as _te:
             _timeout_retry += 1
-            if _timeout_retry <= 3:
+            if _timeout_retry <= max_network_retries:
                 _wait = _retry_wait[min(_timeout_retry - 1, len(_retry_wait) - 1)]
+                if _deadline and time.time() + _wait >= _deadline:
+                    raise TimeoutError(f"{log_msg}: 超过总时限 {deadline_seconds}s") from _te
                 logger.info("%s: 网络错误(%s)，第 %d 次重试（超时 %ds，等待 %ds）",
                             log_msg, type(_te).__name__, _timeout_retry, _cur_timeout, _wait)
                 time.sleep(_wait)
@@ -811,7 +822,9 @@ def get_wiki_node_app_token(wiki_token: str) -> str:
 
 def list_bitable_records(app_token: str, table_id: str,
                          view_id: str = None, page_size: int = 500,
-                         filter_expr: str = None, timeout: int = 30) -> list:
+                         filter_expr: str = None, timeout: int = 30,
+                         max_network_retries: int = 3,
+                         deadline_seconds: int = 0) -> list:
     """获取多维表格记录（自动分页，支持 Token/Cookie 两种模式）
 
     :param app_token: 多维表格 app_token
@@ -820,6 +833,8 @@ def list_bitable_records(app_token: str, table_id: str,
     :param page_size: 每页记录数（最大 500）
     :param filter_expr: 可选的过滤表达式，如 'CurrentValue.[jira号] = "VCU-xxx"'
     :param timeout: 单页请求超时秒数（默认 30，大表可调大）
+    :param max_network_retries: 单页网络错误最多重试次数（默认 3）
+    :param deadline_seconds: 整个查询的总时限，0 表示不限制
     :return: 记录列表，每条为 {"record_id": str, "fields": dict}
     """
     # Cookie 模式：使用内部 API
@@ -834,7 +849,9 @@ def list_bitable_records(app_token: str, table_id: str,
         params["filter"] = filter_expr
     log_msg = "Bitable 过滤查询" if filter_expr else "Bitable 记录查询"
     all_records = _paginate_get(url, _bitable_headers(), params, log_msg,
-                                retry_on_token_expire=True, timeout=timeout)
+                                retry_on_token_expire=True, timeout=timeout,
+                                max_network_retries=max_network_retries,
+                                deadline_seconds=deadline_seconds)
     if filter_expr and not all_records:
         logger.debug("Bitable 过滤查询无记录: table=%s", table_id)
     else:

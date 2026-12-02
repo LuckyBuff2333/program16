@@ -121,6 +121,20 @@ async def _on_startup():
     except Exception as e:
         _logger.warning("飞书长连接客户端启动失败（不影响主服务）: %s", e)
 
+    # 主表后台预热：避免用户首次打开任务总览/按批次排查时冷启动等全表分页
+    def _prewarm_main_table():
+        try:
+            from datetime import datetime, timedelta
+            from src.api.routes.report import _get_main_table_records_for_range
+            today = datetime.now().strftime("%Y-%m-%d")
+            tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+            _get_main_table_records_for_range(today, tomorrow)
+        except Exception as e:
+            _logger.warning("主表后台预热失败（不影响主服务）: %s", e)
+
+    import threading as _threading
+    _threading.Thread(target=_prewarm_main_table, daemon=True, name="main-table-prewarm").start()
+
     # 初始化昨日播报调度器
     try:
         from src.services.server_legacy import _init_daily_scheduler
