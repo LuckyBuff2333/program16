@@ -5624,7 +5624,7 @@ def _ocr_clock_region(frame) -> str:
     try:
         import cv2 as _cv2
         h, w = frame.shape[:2]
-        x1, y0, y1 = int(w * 0.70), int(h * 0.78), int(h * 0.93)
+        x1, y0, y1 = int(w * 0.70), int(h * 0.84), h
         crop = frame[y0:y1, x1:w]
         if crop.size == 0:
             return ""
@@ -5636,6 +5636,7 @@ def _ocr_clock_region(frame) -> str:
                     _cv2.bitwise_not(_cv2.cvtColor(up, _cv2.COLOR_BGR2GRAY))):
             txt = _ocr_image_text(img, max_new_tokens=32) or ""
             if txt.strip():
+                txt = _strip_video_progress_times(txt)
                 logger.info("OCR 右下角时钟区域: %s", txt[:80])
                 return txt
     except Exception as e:
