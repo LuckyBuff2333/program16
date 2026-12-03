@@ -2,6 +2,8 @@
 import asyncio
 import os
 import re
+import threading
+import time
 
 from fastapi import APIRouter, Request, UploadFile, File, Form
 from fastapi.responses import StreamingResponse
@@ -426,12 +428,18 @@ def _to_minute(ts: str) -> str:
     return f"{m.group(1)} {m.group(2)}:00" if m else s
 
 
+_ERROR_MAP_CACHE = {}
+_ERROR_MAP_LOCK = threading.Lock()
+_ERROR_MAP_TTL = 600
+
+
 def _query_latest_error_mappings(bugids: list) -> dict:
     """查询数据沉淀表中每个 bugid 最新失败记录的错误分类映射"""
     from src.config import load_config
     from src.clients import feishu_client
     from src.services.troubleshoot_service import _diag_pre_classify
     from src.api.routes.shared import bitable_text as _bitable_text
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     # 显示专用映射：_ERROR_TYPE_MAP 中为空的条目（走深度分析）在此给出展示分类
     _DISPLAY_MAP = {
         "NO_LOG_ATTACHMENT": "无gmlogger",
@@ -443,43 +451,81 @@ def _query_latest_error_mappings(bugids: list) -> dict:
     table_id = cfg.get("table_id", "")
     if not app_token or not table_id:
         return {}
-    result = {}
-    chunk_size = 20
-    for i in range(0, len(bugids), chunk_size):
-        chunk = bugids[i:i + chunk_size]
+
+    def _query_chunk(chunk: list):
+        key = tuple(chunk)
+        now = time.time()
+        with _ERROR_MAP_LOCK:
+            cached = _ERROR_MAP_CACHE.get(key)
+            if cached and now - cached["ts"] < _ERROR_MAP_TTL:
+                return cached["data"], True
         conditions = [f'CurrentValue.[jira号] = "{b}"' for b in chunk]
         expr = conditions[0] if len(conditions) == 1 else "OR(" + ",".join(conditions) + ")"
+        out = {}
         try:
             records = feishu_client.list_bitable_records(
-                app_token, table_id, filter_expr=expr)
-            # 按 bugid 分组，只取分析结果为失败的
-            bt_map = {}
-            for rec in records:
-                fields = rec.get("fields", {})
-                jira_no = _bitable_text(fields.get("jira号", ""))
-                if not jira_no or jira_no not in bugids:
-                    continue
-                analysis_result = _bitable_text(fields.get("分析结果", ""))
-                if analysis_result != "失败":
-                    continue
-                done_time = _bitable_text(fields.get("分析开始时间", ""))
-                bt_map.setdefault(jira_no, []).append((done_time, fields))
-            # 取最新一条失败记录
-            for jira_no, entries in bt_map.items():
-                entries.sort(key=lambda x: x[0], reverse=True)
-                latest_fields = entries[0][1]
-                error_type = _bitable_text(latest_fields.get("错误类型", "")).strip()
-                error_class = _bitable_text(latest_fields.get("错误分类", "")).strip()
-                err_msg = _bitable_text(latest_fields.get("错误信息", "")).strip()
-                category = _diag_pre_classify(err_msg, error_class, error_type)
-                # 显示映射兜底：ErrorType 在 _ERROR_TYPE_MAP 中为空的条目用显示专用映射
-                if not category:
-                    et_upper = error_type.upper()
-                    if et_upper in _DISPLAY_MAP:
-                        category = _DISPLAY_MAP[et_upper]
-                result[jira_no] = category or error_type or error_class
+                app_token, table_id, filter_expr=expr,
+                timeout=40, max_network_retries=1, deadline_seconds=100)
         except Exception as e:
-            logger.warning("查询数据沉淀错误映射失败(chunk %d): %s", i // chunk_size + 1, e)
+            logger.warning("查询数据沉淀错误映射失败(chunk=%d): %s", len(chunk), e)
+            return out, False
+        # 按 bugid 分组，只取分析结果为失败的
+        bt_map = {}
+        chunk_set = set(chunk)
+        for rec in records:
+            fields = rec.get("fields", {})
+            jira_no = _bitable_text(fields.get("jira号", ""))
+            if not jira_no or jira_no not in chunk_set:
+                continue
+            analysis_result = _bitable_text(fields.get("分析结果", ""))
+            if analysis_result != "失败":
+                continue
+            done_time = _bitable_text(fields.get("分析开始时间", ""))
+            bt_map.setdefault(jira_no, []).append((done_time, fields))
+        # 取最新一条失败记录
+        for jira_no, entries in bt_map.items():
+            entries.sort(key=lambda x: x[0], reverse=True)
+            latest_fields = entries[0][1]
+            error_type = _bitable_text(latest_fields.get("错误类型", "")).strip()
+            error_class = _bitable_text(latest_fields.get("错误分类", "")).strip()
+            err_msg = _bitable_text(latest_fields.get("错误信息", "")).strip()
+            category = _diag_pre_classify(err_msg, error_class, error_type)
+            # 显示映射兜底：ErrorType 在 _ERROR_TYPE_MAP 中为空的条目用显示专用映射
+            if not category:
+                et_upper = error_type.upper()
+                if et_upper in _DISPLAY_MAP:
+                    category = _DISPLAY_MAP[et_upper]
+            out[jira_no] = category or error_type or error_class
+        with _ERROR_MAP_LOCK:
+            if len(_ERROR_MAP_CACHE) > 512:
+                _ERROR_MAP_CACHE.pop(next(iter(_ERROR_MAP_CACHE)))
+            _ERROR_MAP_CACHE[key] = {"ts": time.time(), "data": out}
+        return out, True
+
+    # 实测 3 路并发会争抢飞书 Bitable 过滤查询，触发 ReadTimeout，反而更慢；
+    # 保留 40 条/块 + 顺序查询 + 结果缓存，减少请求次数且更稳定。
+    chunk_size = 40
+    chunks = [bugids[i:i + chunk_size] for i in range(0, len(bugids), chunk_size)]
+    if not chunks:
+        return {}
+    result = {}
+    failed_chunks = []
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="error-map") as pool:
+        futures = [pool.submit(_query_chunk, c) for c in chunks]
+        for fut in as_completed(futures):
+            try:
+                data, ok = fut.result()
+                result.update(data)
+                if not ok:
+                    failed_chunks.append(next(c for c, f in zip(chunks, futures) if f is fut))
+            except Exception as e:
+                logger.warning("错误映射分块异常: %s", e)
+    # 并行失败的分块顺序补查，保证结果完整
+    for c in failed_chunks:
+        data, ok = _query_chunk(c)
+        result.update(data)
+        if not ok:
+            logger.warning("错误映射分块补查仍失败(chunk=%d)", len(c))
     return result
 
 

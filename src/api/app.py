@@ -151,15 +151,15 @@ async def _on_startup():
 
     # 初始化数据看板刷新调度器（每天 00:05 / 12:05，跨机器去重）
     try:
-        from src.services.server_legacy import _init_dashboard_refresh_scheduler
-        _init_dashboard_refresh_scheduler()
+        # 数据更新自动化已暂停：数据看板刷新调度器不再启动
+        pass
     except Exception as e:
         _logger.warning("数据看板刷新调度器初始化失败（不影响主服务）: %s", e)
 
     # 初始化回归数据更新调度器（每天 16:30，跨机器去重）
     try:
-        from src.services.server_legacy import _init_regression_refresh_scheduler
-        _init_regression_refresh_scheduler()
+        # 数据更新自动化已暂停：回归数据更新调度器不再启动
+        pass
     except Exception as e:
         _logger.warning("回归数据更新调度器初始化失败（不影响主服务）: %s", e)
 
