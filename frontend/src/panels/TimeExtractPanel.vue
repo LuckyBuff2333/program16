@@ -323,15 +323,17 @@
                   placeholder="选择/输入时间" style="width:200px" :disabled="timeEdit.saving"></el-date-picker>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="90" align="center">
+            <el-table-column label="操作" width="64" align="center">
               <template #default="{ row }">
                 <el-button link type="primary" :disabled="timeEdit.saving || !row.current_time"
                   @click="row.new_time = row.current_time">恢复</el-button>
               </template>
             </el-table-column>
-            <el-table-column label="最新错误映射" width="140">
+            <!-- 固定宽度：刚好容纳最长错误分类（JIRA 网关回填分析结果失败），超出则省略号 -->
+            <el-table-column label="最新错误映射" width="210">
               <template #default="{ row }">
-                <el-tag v-if="row.error_mapping" type="danger" size="small">{{ row.error_mapping }}</el-tag>
+                <el-tag v-if="row.error_mapping" type="danger" size="small"
+                  style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ row.error_mapping }}</el-tag>
                 <span v-else style="color:#c0c4cc;font-size:12px">-</span>
               </template>
             </el-table-column>

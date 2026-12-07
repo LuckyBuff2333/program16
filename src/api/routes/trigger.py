@@ -409,17 +409,34 @@ _ERROR_MAP_TTL = 600
 
 
 def _query_latest_error_mappings(bugids: list) -> dict:
-    """查询数据沉淀表中每个 bugid 最新失败记录的错误分类映射"""
+    """查询数据沉淀表中每个 bugid 最新失败记录的错误分类
+
+    映射规则与 wrongstudy/error_classification_logic.md 保持一致：
+    优先按「错误类型」(ErrorType) 精确映射到错误分类，未命中时取「错误分类」字段原值。
+    """
     from src.config import load_config
     from src.clients import feishu_client
-    from src.services.troubleshoot_service import _diag_pre_classify
     from src.api.routes.shared import bitable_text as _bitable_text
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    # 显示专用映射：_ERROR_TYPE_MAP 中为空的条目（走深度分析）在此给出展示分类
-    _DISPLAY_MAP = {
-        "NO_LOG_ATTACHMENT": "无gmlogger",
-        "EXTRACTION_NO_LOG": "无gmlogger",
-        "ATTACHMENT_INCOMPLETE": "日志不全",
+    # ErrorType → 错误分类（一个 ErrorType 对应多个错误分类时取第一个主值）
+    _ERROR_TYPE_CLASS_MAP = {
+        "JIRA_API_ERROR": "JIRA API 调用失败",
+        "NO_PROBLEM_TIME": "未找到问题时间",
+        "NO_LOG_ATTACHMENT": "没有可下载的日志附件",
+        "ATTACHMENT_INCOMPLETE": "分卷压缩包不完整",
+        "EXTRACTION_NO_LOG": "处理后未找到有效的日志文件",
+        "EXTRACTION_TIME_FILTERED": "时间过滤后日志为空",
+        "TIME_FILTER_EMPTY": "时间过滤后日志为空",
+        "LLM_CALL_FAILED": "模型调用失败",
+        "REPORT_EMPTY": "分析报告生成失败",
+        "ANALYSIS_PARTIAL": "分析完成但包含部分错误",
+        "REPORT_DELIVERY_FAILED": "飞书文档创建或发送失败",
+        "POST_RESULT_FAILED": "JIRA 网关回填分析结果失败",
+        "TASK_TIMEOUT": "JIRA 分析任务执行超时",
+        "TASK_CANCELLED": "分析任务被取消",
+        "NETWORK_TIMEOUT": "网络通信失败",
+        "NETWORK_ERROR": "网络通信失败",
+        "UNEXPECTED_ERROR": "未预期的错误",
     }
     cfg = load_config().get("feishu_bitable", {})
     app_token = cfg.get("app_token", "")
@@ -463,14 +480,9 @@ def _query_latest_error_mappings(bugids: list) -> dict:
             latest_fields = entries[0][1]
             error_type = _bitable_text(latest_fields.get("错误类型", "")).strip()
             error_class = _bitable_text(latest_fields.get("错误分类", "")).strip()
-            err_msg = _bitable_text(latest_fields.get("错误信息", "")).strip()
-            category = _diag_pre_classify(err_msg, error_class, error_type)
-            # 显示映射兜底：ErrorType 在 _ERROR_TYPE_MAP 中为空的条目用显示专用映射
-            if not category:
-                et_upper = error_type.upper()
-                if et_upper in _DISPLAY_MAP:
-                    category = _DISPLAY_MAP[et_upper]
-            out[jira_no] = category or error_type or error_class
+            # ErrorType 精确映射优先，未命中取「错误分类」字段原值，最后兜底错误类型
+            out[jira_no] = (_ERROR_TYPE_CLASS_MAP.get(error_type.upper())
+                            or error_class or error_type)
         with _ERROR_MAP_LOCK:
             if len(_ERROR_MAP_CACHE) > 512:
                 _ERROR_MAP_CACHE.pop(next(iter(_ERROR_MAP_CACHE)))
