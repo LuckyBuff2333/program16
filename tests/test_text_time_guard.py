@@ -22,8 +22,37 @@ def test_attachment_name_fallback_requires_hit(monkeypatch, issue):
     assert time_str == "" and source == "rejected_after_capture"
 
 
+def test_attachment_name_fallback_hit_archive_main(monkeypatch):
+    """附件名时间与压缩包内 main 文件名时间命中时允许兜底（main 一般在压缩包内）"""
+    from src.services import server_legacy
+    monkeypatch.setattr(jc, "_extract_trigger_time_from_issue_impl",
+                        lambda *a, **k: ("2026-10-27 21:12:00", "评论"))
+    monkeypatch.setattr(server_legacy, "_probe_archive_main_times",
+                        lambda *a, **k: [datetime(2026, 10, 27, 15, 23, 50)])
+    issue = {"fields": {"attachment": [
+        {"filename": "gmlogger_2026_10_27_15_23_55.tar.gz", "size": 1},
+    ]}}
+    time_str, source = jc.extract_trigger_time_from_issue(issue, return_source=True)
+    assert time_str == "2026-10-27 15:23:55"
+    assert source == "附件名(抓包时间兜底)"
+
+
+def test_attachment_name_fallback_miss_archive_main(monkeypatch):
+    """压缩包内 main 文件名时间与附件名时间相差过大时不做兜底"""
+    from src.services import server_legacy
+    monkeypatch.setattr(jc, "_extract_trigger_time_from_issue_impl",
+                        lambda *a, **k: ("2026-10-27 21:12:00", "评论"))
+    monkeypatch.setattr(server_legacy, "_probe_archive_main_times",
+                        lambda *a, **k: [datetime(2026, 10, 27, 9, 0, 0)])
+    issue = {"fields": {"attachment": [
+        {"filename": "gmlogger_2026_10_27_15_23_55.tar.gz", "size": 1},
+    ]}}
+    time_str, source = jc.extract_trigger_time_from_issue(issue, return_source=True)
+    assert time_str == "" and source == "rejected_after_capture"
+
+
 def test_attachment_name_fallback_hit_main_filename(monkeypatch):
-    """附件名时间与 main 文件名时间命中时允许兜底"""
+    """附件名时间与直接上传的 main 附件文件名时间命中时允许兜底（免下载压缩包）"""
     monkeypatch.setattr(jc, "_extract_trigger_time_from_issue_impl",
                         lambda *a, **k: ("2026-10-27 21:12:00", "评论"))
     issue = {"fields": {"attachment": [

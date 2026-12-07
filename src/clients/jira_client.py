@@ -691,7 +691,8 @@ def _attachment_name_time_verified(issue: dict, att_tt: str, main_times=None) ->
     """附件名时间兜底准入校验
 
     附件名时间必须命中以下任一条件才允许作为兜底，否则不兜底：
-    1) main 文件名中的时间（直接上传的 main 附件，或压缩包内 main 文件名）
+    1) main 文件名中的时间（容差 2 分钟）。main 一般位于压缩包内，由 _probe_archive_main_times 探测；
+       若存在直接上传的 main 附件则先行比对，可免去压缩包下载
     2) txt / *.log / logcat 等文本类附件内容中的时间
 
     :param main_times: 已探测到的压缩包内 main 文件名时间，避免重复下载
@@ -700,9 +701,10 @@ def _attachment_name_time_verified(issue: dict, att_tt: str, main_times=None) ->
     if not att_tt:
         return False
     attachments = (issue.get("fields") or {}).get("attachment") or []
-    # 条件1：main 文件名时间命中
+    # 条件1a：直接上传的 main 附件文件名时间命中（快速路径）
     if _attachment_name_time_allowed(attachments, att_tt):
         return True
+    # 条件1b：压缩包内 main 文件名时间命中（主路径）
     if main_times is None:
         try:
             from src.services.server_legacy import _probe_archive_main_times
