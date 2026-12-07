@@ -3,6 +3,7 @@
 mock 模式下直接从本地测试数据表（bug_test_data.csv）读取评论与根因，
 不再使用硬编码兜底数据。
 """
+import os
 import re
 from datetime import datetime, timedelta
 
@@ -633,6 +634,106 @@ def _extract_attachment_time(issue: dict) -> str:
     return ""
 
 
+def _time_within_2min(a_str: str, b_str: str) -> bool:
+    """判断两个时间字符串是否指向同一时刻（容差 2 分钟）
+
+    - 双方均为完整日期时间：按完整 datetime 比较，差值 ≤120 秒
+    - 任一方仅有时分：仅比较时分，差值 ≤2 分钟（忽略日期差异）
+    """
+    a_dt = _parse_datetime_string(str(a_str)) if a_str else None
+    b_dt = _parse_datetime_string(str(b_str)) if b_str else None
+    if a_dt and b_dt:
+        return abs((a_dt[1] - b_dt[1]).total_seconds()) <= 120
+    ma = re.search(r'(\d{1,2}):(\d{2})', str(a_str or ""))
+    mb = re.search(r'(\d{1,2}):(\d{2})', str(b_str or ""))
+    if not (ma and mb):
+        return False
+    diff = abs((int(ma.group(1)) * 60 + int(ma.group(2)))
+               - (int(mb.group(1)) * 60 + int(mb.group(2))))
+    return diff <= 2
+
+
+def _attachment_name_time_allowed(attachments: list, att_tt: str) -> bool:
+    """附件名时间是否与直接上传的 main 文件名时间命中（容差 2 分钟）"""
+    if not att_tt:
+        return False
+    from src.services.server_legacy import _diag_parse_entry_time
+    for a in attachments or []:
+        fn = (a.get("filename") or "").strip()
+        if "main" not in os.path.basename(fn).lower():
+            continue
+        parsed = _diag_parse_entry_time(fn)
+        if not parsed:
+            continue
+        if _time_within_2min(parsed[0], att_tt):
+            return True
+    return False
+
+
+def _is_txt_like_attachment(filename: str) -> bool:
+    """是否为 txt / *.log / logcat 等文本类附件
+
+    logcat 类包含 logcat 及 logcat_2026-10-20-14-40-00.283 这类带时间戳的无后缀文件
+    """
+    base = str(filename or "").replace("\\", "/").split("/")[-1].strip().lower()
+    if not base:
+        return False
+    if base.endswith(".txt") or base.endswith(".log"):
+        return True
+    if base.startswith("logcat"):
+        # 带时间戳的 logcat 无后缀文件仍属文本类，排除已知文件后缀
+        rest = base[len("logcat"):]
+        return not rest.endswith((".zip", ".7z", ".rar", ".tar", ".gz", ".txt", ".log"))
+    return False
+
+
+def _attachment_name_time_verified(issue: dict, att_tt: str, main_times=None) -> bool:
+    """附件名时间兜底准入校验
+
+    附件名时间必须命中以下任一条件才允许作为兜底，否则不兜底：
+    1) main 文件名中的时间（直接上传的 main 附件，或压缩包内 main 文件名）
+    2) txt / *.log / logcat 等文本类附件内容中的时间
+
+    :param main_times: 已探测到的压缩包内 main 文件名时间，避免重复下载
+    :return: 命中返回 True
+    """
+    if not att_tt:
+        return False
+    attachments = (issue.get("fields") or {}).get("attachment") or []
+    # 条件1：main 文件名时间命中
+    if _attachment_name_time_allowed(attachments, att_tt):
+        return True
+    if main_times is None:
+        try:
+            from src.services.server_legacy import _probe_archive_main_times
+            main_times = _probe_archive_main_times(issue)
+        except Exception as e:
+            logger.warning("main 文件名时间探测失败: %s", e)
+            main_times = []
+    for dt in main_times or []:
+        if _time_within_2min(dt.strftime("%Y-%m-%d %H:%M:%S"), att_tt):
+            logger.info("附件名时间 %s 与压缩包内 main 文件名时间命中", att_tt)
+            return True
+    # 条件2：文本类附件内容时间命中
+    try:
+        from src.services.server_legacy import _diag_read_logcat_text, _jira_att_auth
+        headers, timeout = _jira_att_auth()
+    except Exception as e:
+        logger.warning("附件内容校验初始化失败: %s", e)
+        return False
+    for att in attachments:
+        if not _is_txt_like_attachment(att.get("filename") or ""):
+            continue
+        text = _diag_read_logcat_text(att, headers, min(timeout, 60))
+        if not text:
+            continue
+        matched, _has_date = extract_logcat_time(text, att_tt)
+        if matched and _time_within_2min(matched, att_tt):
+            logger.info("附件名时间 %s 在文本附件 %s 内容中命中", att_tt, att.get("filename", ""))
+            return True
+    return False
+
+
 def _parse_filename_time(filename: str, file_type: str) -> tuple:
     """从文件名解析时间，返回 (时间字符串, datetime) 或 None"""
     if file_type == "gmlogger":
@@ -1016,15 +1117,11 @@ def _extract_trigger_time_from_issue_impl(issue: dict, return_source: bool = Fal
                     return _ret(_supplement_from_gmlogger(issue, best_time), "标题")
                 logger.info("从标题中提取到时间: %s", best_time)
                 return _ret(_supplement_from_gmlogger(issue, best_time), "标题")
-    # ---- 2. 自定义字段（Initial Setting / Operation Schedule / Unit Test）----
-    # 自定义字段中的 Time 是人工明确标注的时间，优先于评论区/描述中的偶发时间
-    custom_time = _extract_from_custom_fields(issue)
-    if custom_time:
-        return _ret(_supplement_from_gmlogger(issue, custom_time), "字段")
-    # ---- 3. 评论区（按时间正序，跳过AI分析评论，优先原始问题描述）----
+    # ---- 2. 评论区（按时间正序，跳过AI分析评论，优先原始问题描述）----
+    # 评论区时间来自设备日志，比自定义字段更贴近实际触发时间
     comment_obj = fields.get("comment") or {}
     raw_comments = comment_obj.get("comments") or []
-    raw_comments.sort(key=lambda c: c.get("created", ""))  # 正序：最早的评论最接近问题发生时间
+    raw_comments.sort(key=lambda c: c.get("created", ""), reverse=True)  # 倒序：最新评论时间更贴近实际触发时间
     # mock 格式：顶层 comments 列表，无创建时间信息
     if not raw_comments and issue.get("comments"):
         _ct = extract_trigger_time_from_comments(issue["comments"])
@@ -1050,6 +1147,10 @@ def _extract_trigger_time_from_issue_impl(issue: dict, return_source: bool = Fal
                 if best:
                     logger.info("从评论区日志相关行中提取到时间: %s", best[0])
                     return _ret(best[0], "评论")
+    # ---- 3. 自定义字段（Initial Setting / Operation Schedule / Unit Test）----
+    custom_time = _extract_from_custom_fields(issue)
+    if custom_time:
+        return _ret(_supplement_from_gmlogger(issue, custom_time), "字段")
     # ---- 4. 描述(description) ----
     description = fields.get("description") or ""
     if isinstance(description, dict):
@@ -1076,8 +1177,11 @@ def _extract_trigger_time_from_issue_impl(issue: dict, return_source: bool = Fal
     if not skip_attachment:
         att_time = _extract_attachment_time(issue)
         if att_time:
-            logger.info("从附件文件名中提取到时间: %s", att_time)
-            return _ret(_supplement_from_gmlogger(issue, att_time), "附件名")
+            # 附件名时间需命中 main 文件名时间或文本类附件内容时间才允许兑底
+            if _attachment_name_time_verified(issue, att_time):
+                logger.info("从附件文件名中提取到时间: %s", att_time)
+                return _ret(_supplement_from_gmlogger(issue, att_time), "附件名")
+            logger.info("附件名时间 %s 未命中 main 文件名/文本附件内容，不做兑底", att_time)
     return _ret("", "")
 
 
@@ -1165,7 +1269,8 @@ def _extract_trigger_time_with_capture_guard(issue: dict, return_source: bool = 
     """提取触发时间（在原有文本/字段/附件逻辑外增加方向校验）
 
     事件必然发生在日志抓包之前，所以文本/字段提取到的时间如果**晚于抓包时间 5 分钟以上**，
-    说明抓到的是别的时间（隔天、隔小时），改为用日志附件名时间兜底；兜底不可用时返回空。
+    说明抓到的是别的时间（隔天、隔小时），改为探测压缩包内 main 文件名时间做命中对比；
+    压缩包不可用时回退日志附件名时间；兜底均不可用时返回空。
     """
     def _ret(time_str, source_label):
         return (time_str, source_label) if return_source else time_str
@@ -1189,11 +1294,33 @@ def _extract_trigger_time_with_capture_guard(issue: dict, return_source: bool = 
     logger.warning("提取时间 %s 晚于日志抓包时间 %s，判定不可信", time_str, cap)
     if skip_attachment:
         return _ret("", "rejected_after_capture")
+    # 优先探测压缩包内所有 main 文件名时间做命中对比；压缩包不可用时回退日志附件名时间
+    try:
+        from src.services.server_legacy import _probe_archive_main_times
+        main_times = _probe_archive_main_times(issue)
+    except Exception as e:
+        logger.warning("压缩包内 main 文件名时间探测失败: %s", e)
+        main_times = []
+    if main_times:
+        # 优先按完整时间比较；完整日期不同但时分接近（如跨天日志）时退化为时分秒比较
+        _sec_of_day = lambda d: d.hour * 3600 + d.minute * 60 + d.second
+        best = min(main_times, key=lambda d: abs((d - parsed[1]).total_seconds()))
+        diff = abs((best - parsed[1]).total_seconds())
+        if diff > 300:
+            best = min(main_times, key=lambda d: abs(_sec_of_day(d) - _sec_of_day(parsed[1])))
+            diff = abs(_sec_of_day(best) - _sec_of_day(parsed[1]))
+        if diff <= 300:  # 5分钟内
+            result = best.strftime("%Y-%m-%d %H:%M:%S")
+            logger.info("改用压缩包内 main 文件名时间兜底: %s（差%d秒）", result, diff)
+            return _ret(result, "main文件名(抓包时间兜底)")
     fallback = extract_attachment_time(issue)
     fb = _parse_datetime_string(str(fallback)) if fallback else None
     if fb and (fb[1] - cap).total_seconds() <= 300:
-        logger.info("改用日志附件名时间兜底: %s", fallback)
-        return _ret(fallback, "附件名(抓包时间兜底)")
+        # 附件名时间需命中 main 文件名时间或文本类附件内容时间才允许兑底
+        if _attachment_name_time_verified(issue, fallback, main_times=main_times):
+            logger.info("改用日志附件名时间兜底: %s", fallback)
+            return _ret(fallback, "附件名(抓包时间兜底)")
+        logger.info("附件名时间 %s 未命中 main 文件名/文本附件内容，不做抓包兜底", fallback)
     return _ret("", "rejected_after_capture")
 
 

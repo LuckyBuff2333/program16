@@ -176,24 +176,6 @@ def _expand_time_range(issue: dict, base_tt: str) -> list:
     return out
 
 
-def _attachment_name_time_allowed(attachments: list, att_tt: str) -> bool:
-    """附件名兜底只允许：与 main 文件名时间相差 ≤1 分钟。"""
-    if not att_tt:
-        return False
-    from src.services.server_legacy import _diag_parse_entry_time, _ts_parse_datetime
-    att_dt = _ts_parse_datetime(str(att_tt)[:19])
-    if not att_dt:
-        return False
-    for a in attachments or []:
-        fn = (a.get("filename") or "").strip()
-        if "main" not in os.path.basename(fn).lower():
-            continue
-        parsed = _diag_parse_entry_time(fn)
-        if parsed and abs((parsed[1] - att_dt).total_seconds()) <= 60:
-            return True
-    return False
-
-
 def _extract_time_common(issue: dict, attachments: list, img_headers: dict,
                          img_to: int, bugid: str, stop_event=None,
                          ignore_archive_limit: bool = False) -> tuple:
