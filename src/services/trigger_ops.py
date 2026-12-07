@@ -485,8 +485,8 @@ def _ensure_trigger_time_bugid_cache():
     logger.info("触发时间缓存已加载: %d 条记录", len(_trigger_time_bugid_cache))
 
 
-# ── 按需搜索：少量查询时用 filter_expr 逐表搜索，避免全量加载 ──
-_FILTER_SEARCH_THRESHOLD = 100  # bugid 数量 < 此值时走 filter 分块搜索，超过走全量加载
+# ── 按需搜索：少量查询时用 search API 结构化过滤逐表搜索，避免全量加载 ──
+_FILTER_SEARCH_THRESHOLD = 100  # bugid 数量 < 此值时走 search 分块搜索，超过走全量加载
 _TRIGGER_CLOUD_CACHE_TTL = 60  # 全量触发时间缓存 60 秒，避免重复加载 20+ 张表
 _trigger_cloud_cache = None
 _trigger_cloud_cache_ts = 0.0
@@ -500,18 +500,41 @@ def _invalidate_trigger_cloud_cache():
     _trigger_cloud_cache_ts = 0.0
 
 
+def _query_trigger_records(app_token: str, tid: str, bugids: list) -> list:
+    """用 search API 结构化过滤查询单表记录
+
+    search API 的 is 条件走字段索引，实测比 GET + CurrentValue OR 表达式快一个量级，
+    0 命中表约 0.2s（表达式过滤需 5~10s）。注意 value 必须是单元素数组，
+    多值数组会报 InvalidFilter(1254018)，isAny/containsAny 算子不被支持。
+    """
+    from src.clients import feishu_client
+    filter_obj = {
+        "conjunction": "or",
+        "conditions": [{"field_name": "jira号", "operator": "is", "value": [b]}
+                       for b in bugids],
+    }
+    try:
+        return feishu_client.search_bitable_records(
+            app_token, tid, filter_obj=filter_obj,
+            field_names=["jira号", _TT_FIELD], timeout=15)
+    except ValueError as e:
+        if "FieldNameNotFound" not in str(e):
+            raise
+        # 表结构差异导致裁剪字段缺失（含仅存旧字段的表）：退化为全字段查询保证结果完整
+        logger.warning("表 %s 缺少裁剪字段，改为全字段查询: %s", tid[:8], e)
+        return feishu_client.search_bitable_records(
+            app_token, tid, filter_obj=filter_obj, timeout=15)
+
+
 def _search_trigger_time_single(bugid: str) -> dict:
-    """用 filter_expr 逐表搜索单个 Jira 号，命中即停
+    """用 search API 逐表搜索单个 Jira 号，命中即停
 
     :return: {"table_id", "record_id", "trigger_time"} 或 None
     """
-    from src.clients import feishu_client
     app_token, table_ids = _get_trigger_time_table_cfg()
-    filter_expr = f'CurrentValue.[jira号] = "{bugid}"'
     for tid in table_ids:
         try:
-            records = feishu_client.list_bitable_records(
-                app_token, tid, filter_expr=filter_expr)
+            records = _query_trigger_records(app_token, tid, [bugid])
             if records:
                 rec = records[0]
                 fields = rec.get("fields", {})
@@ -527,13 +550,12 @@ def _search_trigger_time_single(bugid: str) -> dict:
 
 
 def _search_trigger_time_batch(bugids: list) -> tuple:
-    """用 filter_expr OR 分块搜索 Jira 号，返回 ({bugid: trigger_time}, {已记录的bugid})
+    """用 search API 结构化过滤分块搜索 Jira 号，返回 ({bugid: trigger_time}, {已记录的bugid})
 
     每次查 50 个，最多 10 轮（500 条），适合 < 500 个 bugid 的场景。
     超过 500 条应走全量加载 _load_cloud_trigger_cache。
     第二个返回值为云端已存在的所有 bugid（含空时间记录），用于避免重复提取。
     """
-    from src.clients import feishu_client
     if not bugids:
         return {}, set()
     app_token, table_ids = _get_trigger_time_table_cfg()
@@ -545,33 +567,30 @@ def _search_trigger_time_batch(bugids: list) -> tuple:
     total_rounds = 0
     import concurrent.futures as _cf
 
-    def _query_one(tid, filter_expr):
+    def _query_one(tid, chunk):
         import time as _time
+        _last_err = None
         for _attempt in range(3):
             try:
-                records = feishu_client.list_bitable_records(
-                    app_token, tid, filter_expr=filter_expr)
-                return tid, records, None
+                return tid, _query_trigger_records(app_token, tid, chunk), None
             except Exception as e:
+                _last_err = e
                 # 429 限流：等待后重试
                 if 'TooManyRequest' in str(e) or '1254290' in str(e):
                     _time.sleep(1.5 * (_attempt + 1))
                     continue
                 return tid, [], e
-        return tid, [], e
+        return tid, [], _last_err
 
     for round_idx in range(max_rounds):
         if not remaining:
             break
         chunk = remaining[:chunk_size]
         remaining = remaining[chunk_size:]
-        # 构建 OR 过滤表达式
-        conditions = [f'CurrentValue.[jira号] = "{b}"' for b in chunk]
-        filter_expr = conditions[0] if len(conditions) == 1 else "OR(" + ",".join(conditions) + ")"
-        # 并发查询各表，命中足够即停
+        # 并发查询各表，命中足够即停（workers=8 实测稳定，10 会触发飞书限流）
         remaining_set = set(chunk)
-        with _cf.ThreadPoolExecutor(max_workers=min(6, max(1, len(table_ids)))) as pool:
-            futures = {pool.submit(_query_one, tid, filter_expr): tid for tid in table_ids}
+        with _cf.ThreadPoolExecutor(max_workers=min(8, max(1, len(table_ids)))) as pool:
+            futures = {pool.submit(_query_one, tid, chunk): tid for tid in table_ids}
             for fut in _cf.as_completed(futures):
                 tid, records, err = fut.result()
                 if err:
