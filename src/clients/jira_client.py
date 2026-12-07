@@ -281,28 +281,6 @@ def _is_valid_date(year: int, month: int, day: int) -> bool:
     return 1 <= day <= max_days[month - 1]
 
 
-# Unix epoch 零在 UTC+8 下的标准表示，常见于 RTC 未初始化或时间戳占位符
-_EPOCH_ZERO_STR = "1970-01-01 08:00:00"
-
-
-def _is_epoch_zero(time_str: str) -> bool:
-    """判断时间字符串是否为 Unix epoch 零（设备时钟未同步导致的时间）
-
-    所有 1970-01-01 的时间均视为 epoch zero：
-    - 设备时钟未初始化时，任何时刻都是距 epoch 的偏移
-    - 无论是 00:01:59 还是 08:12:40，均来自同一次未同步时钟的启动会话
-    """
-    if not time_str:
-        return False
-    s = time_str.strip()
-    if s == _EPOCH_ZERO_STR:
-        return True
-    if len(s) < 19:
-        return False
-    # 只要是 1970-01-01 就视为 epoch zero
-    return s[:10] == "1970-01-01"
-
-
 def _parse_datetime_string(text: str) -> tuple:
     """尝试多种格式解析日期时间字符串，返回 (标准化时间字符串, datetime) 或 None
 
@@ -318,10 +296,7 @@ def _parse_datetime_string(text: str) -> tuple:
         try:
             ts = datetime.strptime(text[:len("2025-04-15 19:07:30")], fmt)
             if _is_valid_date(ts.year, ts.month, ts.day):
-                result_str = ts.strftime("%Y-%m-%d %H:%M:%S")
-                if _is_epoch_zero(result_str):
-                    continue
-                return (result_str, ts)
+                return (ts.strftime("%Y-%m-%d %H:%M:%S"), ts)
         except (ValueError, IndexError):
             continue
     # 正则提取 YYYY/MM/DD HH:MM 格式
@@ -332,10 +307,7 @@ def _parse_datetime_string(text: str) -> tuple:
             try:
                 ts = datetime.strptime(raw, fmt)
                 if _is_valid_date(ts.year, ts.month, ts.day):
-                    result_str = ts.strftime("%Y-%m-%d %H:%M:%S")
-                    if _is_epoch_zero(result_str):
-                        continue
-                    return (result_str, ts)
+                    return (ts.strftime("%Y-%m-%d %H:%M:%S"), ts)
             except ValueError:
                 continue
     # 正则提取 YYYY.M.D HH:MM 格式
@@ -346,10 +318,7 @@ def _parse_datetime_string(text: str) -> tuple:
             try:
                 ts = datetime.strptime(raw, fmt)
                 if _is_valid_date(ts.year, ts.month, ts.day):
-                    result_str = ts.strftime("%Y-%m-%d %H:%M:%S")
-                    if _is_epoch_zero(result_str):
-                        continue
-                    return (result_str, ts)
+                    return (ts.strftime("%Y-%m-%d %H:%M:%S"), ts)
             except ValueError:
                 continue
     return None
@@ -1075,10 +1044,6 @@ def _extract_trigger_time_from_issue_impl(issue: dict, return_source: bool = Fal
             if log_times:
                 best = _pick_best_time(log_text, log_times)
                 if best:
-                    if _is_epoch_zero(best[0]):
-                        # 当前评论时间为 epoch zero，跳过继续看下一条评论
-                        logger.info("评论区日志时间 %s 为 epoch zero，跳过", best[0])
-                        continue
                     logger.info("从评论区日志相关行中提取到时间: %s", best[0])
                     return _ret(best[0], "评论")
     # ---- 3. 自定义字段（Initial Setting / Operation Schedule / Unit Test）----
@@ -1200,8 +1165,8 @@ def _extract_trigger_time_with_capture_guard(issue: dict, return_source: bool = 
     """提取触发时间（在原有文本/字段/附件逻辑外增加方向校验）
 
     事件必然发生在日志抓包之前，所以文本/字段提取到的时间如果**晚于抓包时间 5 分钟以上**，
-    说明抓到的是别的时间（隔天、隔小时），改为探测压缩包内所有 main 文件名时间做命中对比；
-    兜底不可用时返回空。
+    说明抓到的是别的时间（隔天、隔小时），改为探测压缩包内 main 文件名时间做命中对比；
+    压缩包不可用时回退日志附件名时间；兜底均不可用时返回空。
     """
     def _ret(time_str, source_label):
         return (time_str, source_label) if return_source else time_str
@@ -1225,23 +1190,30 @@ def _extract_trigger_time_with_capture_guard(issue: dict, return_source: bool = 
     logger.warning("提取时间 %s 晚于日志抓包时间 %s，判定不可信", time_str, cap)
     if skip_attachment:
         return _ret("", "rejected_after_capture")
-    # 不再用 gmlogger 文件名直接兜底，改为探测压缩包内所有 main 文件名时间做命中对比
+    # 优先探测压缩包内所有 main 文件名时间做命中对比；压缩包不可用时回退日志附件名时间
     try:
         from src.services.server_legacy import _probe_archive_main_times
         main_times = _probe_archive_main_times(issue)
-        if main_times:
-            # 从 main 时间中选与提取时间时分最接近的
-            best = min(main_times, key=lambda d: abs(
-                (d.hour * 3600 + d.minute * 60 + d.second) -
-                (parsed[1].hour * 3600 + parsed[1].minute * 60 + parsed[1].second)))
-            diff = abs((best.hour * 3600 + best.minute * 60 + best.second) -
-                       (parsed[1].hour * 3600 + parsed[1].minute * 60 + parsed[1].second))
-            if diff <= 300:  # 5分钟内
-                result = best.strftime("%Y-%m-%d %H:%M:%S")
-                logger.info("改用压缩包内 main 文件名时间兜底: %s（差%d秒）", result, diff)
-                return _ret(result, "main文件名(抓包时间兜底)")
     except Exception as e:
         logger.warning("压缩包内 main 文件名时间探测失败: %s", e)
+        main_times = []
+    if main_times:
+        # 优先按完整时间比较；完整日期不同但时分接近（如跨天日志）时退化为时分秒比较
+        _sec_of_day = lambda d: d.hour * 3600 + d.minute * 60 + d.second
+        best = min(main_times, key=lambda d: abs((d - parsed[1]).total_seconds()))
+        diff = abs((best - parsed[1]).total_seconds())
+        if diff > 300:
+            best = min(main_times, key=lambda d: abs(_sec_of_day(d) - _sec_of_day(parsed[1])))
+            diff = abs(_sec_of_day(best) - _sec_of_day(parsed[1]))
+        if diff <= 300:  # 5分钟内
+            result = best.strftime("%Y-%m-%d %H:%M:%S")
+            logger.info("改用压缩包内 main 文件名时间兜底: %s（差%d秒）", result, diff)
+            return _ret(result, "main文件名(抓包时间兜底)")
+    fallback = extract_attachment_time(issue)
+    fb = _parse_datetime_string(str(fallback)) if fallback else None
+    if fb and (fb[1] - cap).total_seconds() <= 300:
+        logger.info("改用日志附件名时间兜底: %s", fallback)
+        return _ret(fallback, "附件名(抓包时间兜底)")
     return _ret("", "rejected_after_capture")
 
 
@@ -1249,12 +1221,7 @@ def extract_trigger_time_from_issue(issue: dict, return_source: bool = False, sk
     value = _extract_trigger_time_with_capture_guard(
         issue, return_source=return_source, skip_attachment=skip_attachment)
     if return_source and isinstance(value, tuple):
-        time_str = value[0]
-        if _is_epoch_zero(time_str):
-            time_str = ""
-        return _guard_jira_time(issue, time_str), value[1]
-    if _is_epoch_zero(value):
-        value = ""
+        return _guard_jira_time(issue, value[0]), value[1]
     return _guard_jira_time(issue, value)
 
 

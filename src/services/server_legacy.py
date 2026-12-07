@@ -5123,11 +5123,11 @@ def _check_archives_corrupted(gm_probe_result: dict, attachments: list) -> bool:
 def _probe_archive_main_times(issue: dict) -> list:
     """探测压缩包内所有 main 文件名的时间，返回 datetime 列表
 
-    供 _extract_trigger_time_with_capture_guard 在被抓包校验拒绝后使用。
-    :return: [datetime, ...] 或 []
+    供 _extract_trigger_time_with_capture_guard 在被抓包校验拒绝后，
+    用包内 main 文件名时间做命中对比；压缩包不可用时返回空列表，由调用方回退到附件名时间。
+    :return: [datetime, ...]
     """
     try:
-        from src.clients import jira_client as _jc
         fields = issue.get("fields") or {}
         attachments = fields.get("attachment") or []
         bugid = str(issue.get("key") or "")
@@ -5136,8 +5136,7 @@ def _probe_archive_main_times(issue: dict) -> list:
             attachments, headers, timeout, bugid,
             include_non_gmlogger=True)
         if gm_probe.get("status") == "ok":
-            main_times = gm_probe.get("main_times") or []
-            return [dt for _, dt in main_times]
+            return [dt for _, dt in (gm_probe.get("main_times") or [])]
     except Exception as e:
         logger.warning("_probe_archive_main_times 异常: %s", e)
     return []
