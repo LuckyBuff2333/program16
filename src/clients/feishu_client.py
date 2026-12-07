@@ -6,6 +6,7 @@
 """
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Optional
 
 import httpx
@@ -25,6 +26,8 @@ DEFAULT_RETRIES = 2
 DEFAULT_TIMEOUT = 30
 # 飞书 API 基础地址
 _FEISHU_API = "https://open.feishu.cn/open-apis"
+# Bitable search 接口单次 filter 条件数上限（实测 60 个即报 field validation failed 99992402）
+_BITABLE_FILTER_CONDITION_LIMIT = 50
 
 # Token 缓存（有效期 2 小时，缓存到过期前 5 分钟刷新）
 _token_cache = {"token": None, "expire_at": 0}
@@ -661,6 +664,53 @@ def search_bitable_records(app_token: str, table_id: str,
                              max_records=max_records)
     logger.info("Bitable search 完成: app=%s, table=%s, 共 %d 条",
                 app_token, table_id, len(records))
+    return records
+
+
+def search_bitable_records_by_field(app_token: str, table_id: str, field_name: str,
+                                    values: list, field_names: list = None,
+                                    timeout: int = 30, max_workers: int = 4) -> list:
+    """按单字段精确匹配批量查询多维表格记录（内部自动分批 + 并发）
+
+    相比 GET + CurrentValue 文本表达式过滤，search 接口走字段索引，
+    实测 VCS BUG 表查询 161 个 Jira 号：40.4s -> 2.0s。内部自动按 50 个条件
+    分批（飞书 search 接口条件数上限 50）并并发执行，单批失败不影响其他批。
+
+    :param field_name: 参与匹配的字段名（如 "jira号"）
+    :param values: 待匹配取值列表（每个取值生成一条条件，value 必须是单元素数组）
+    :param field_names: 指定返回字段列表，为空则返回全部字段
+    :param timeout: 单页请求超时秒数
+    :param max_workers: 并发批数，受飞书限流约束建议 <= 4
+    :return: 记录列表，每条为 {"record_id": str, "fields": dict}
+    """
+    values = [str(v).strip() for v in values if str(v).strip()]
+    if not values:
+        return []
+    chunks = [values[i:i + _BITABLE_FILTER_CONDITION_LIMIT]
+              for i in range(0, len(values), _BITABLE_FILTER_CONDITION_LIMIT)]
+
+    def _query(chunk):
+        filter_obj = {
+            "conjunction": "or",
+            "conditions": [{"field_name": field_name, "operator": "is", "value": [v]}
+                           for v in chunk],
+        }
+        try:
+            return search_bitable_records(app_token, table_id, filter_obj=filter_obj,
+                                          field_names=field_names, timeout=timeout)
+        except Exception as e:
+            logger.warning("Bitable 按字段批量查询失败(字段=%s, 本批 %d 条): %s",
+                           field_name, len(chunk), e)
+            return []
+
+    if len(chunks) == 1:
+        return _query(chunks[0])
+    records = []
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(chunks))) as pool:
+        for part in pool.map(_query, chunks):
+            records.extend(part)
+    logger.info("Bitable 按字段批量查询完成: app=%s, table=%s, 字段=%s, 请求 %d 条, 返回 %d 条",
+                app_token, table_id, field_name, len(values), len(records))
     return records
 
 

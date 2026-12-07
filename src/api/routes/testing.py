@@ -729,7 +729,7 @@ async def _do_bitable_vcs_query(date_from: str, date_to: str, filter_ai: bool):
 async def vcs_problem_time_query(request: Request):
     """按 Jira 号从 VCS BUG 表筛选查询问题发生时间字段
 
-    使用 filter_expr OR 分批查询（每批 20 条），返回 {jira号: 问题发生时间} 映射。
+    使用 search 接口结构化过滤（内部按 50 个条件分批并发），返回 {jira号: 问题发生时间} 映射。
     """
     body = await request.json() or {}
     bugids = [str(b).strip() for b in (body.get("bugids") or []) if str(b).strip()]
@@ -740,21 +740,18 @@ async def vcs_problem_time_query(request: Request):
         app_token = "HOARbsrB0aSViFs5AjNchSQ0nAf"
         table_id = "tblr4oboVbKsV6y1"
         loop = asyncio.get_event_loop()
+        # search 接口走字段索引，比 GET + CurrentValue 表达式快一个量级
+        records = await loop.run_in_executor(
+            None, lambda: _fc.search_bitable_records_by_field(
+                app_token, table_id, "jira号", bugids,
+                field_names=["jira号", "问题发生时间"], timeout=30))
         result = {}
-        chunk_size = 20
-        for i in range(0, len(bugids), chunk_size):
-            chunk = bugids[i:i + chunk_size]
-            conditions = [f'CurrentValue.[jira号] = "{b}"' for b in chunk]
-            expr = conditions[0] if len(conditions) == 1 else "OR(" + ",".join(conditions) + ")"
-            records = await loop.run_in_executor(
-                None, lambda e=expr: _fc.list_bitable_records(
-                    app_token, table_id, filter_expr=e))
-            for rec in records:
-                fields = rec.get("fields", {})
-                jira_no = _bitable_text(fields.get("jira号", ""))
-                pt = _bitable_text(fields.get("问题发生时间", ""))
-                if jira_no and pt:
-                    result[jira_no] = pt
+        for rec in records:
+            fields = rec.get("fields", {})
+            jira_no = _bitable_text(fields.get("jira号", ""))
+            pt = _bitable_text(fields.get("问题发生时间", ""))
+            if jira_no and pt:
+                result[jira_no] = pt
         found = len(result)
         logger.info("VCS BUG 问题发生时间查询: %d/%d 命中", found, len(bugids))
         return _ok({"problem_times": result, "hit": found, "total": len(bugids)},
