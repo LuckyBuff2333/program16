@@ -13,6 +13,7 @@ from src.core.attachment_guard import begin_batch as _begin_attach_batch
 from src.api.routes.shared import run_blocking as _run_blocking
 from src.services.trigger_ops import remember_ref_time as _remember_ref_time
 from src.services.server_legacy import _diag_gmlogger_times as _gm_times_of
+from src.services.server_legacy import _comment_time_hits_main
 from src.schemas.common import ApiResponse
 from src.schemas.trigger import (
     BugidListRequest, UpdateTriggerTimeRequest, BatchUpdateRequest,
@@ -76,55 +77,6 @@ def _comment_time_match_text(comment_tt: str, attachments: list) -> str:
                 return f"{now.year}-{int(m.group(1)):02d}-{int(m.group(2)):02d} {hh}:{mi}:00"
         return s
     return s
-
-
-def _comment_time_hits_main(issue: dict, comment_tt: str, attachments: list,
-                            headers: dict, timeout: int, bugid: str) -> bool:
-    """评论完整时间是否能在压缩包 main 时间中命中（按分钟）。"""
-    import re
-    from src.services.server_legacy import _diag_gmlogger_main_times, _ts_parse_datetime
-    cdt = _ts_parse_datetime(str(comment_tt)[:19])
-    if not cdt:
-        return False
-    archives = [a for a in (attachments or [])
-                if (a.get("filename") or "").lower().endswith(
-                    (".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst"))
-                or re.search(r"\.(zip|7z|rar)\.\d+$", (a.get("filename") or "").lower())
-                or re.search(r"\.z\d{1,3}$", (a.get("filename") or "").lower())]
-    if not archives:
-        return True
-    try:
-        probe = _diag_gmlogger_main_times(
-            attachments, headers, timeout, bugid, include_non_gmlogger=True,
-            ignore_archive_limit=True)
-        times = (probe.get("main_times") or []) + (probe.get("all_times") or [])
-        def _matches(times):
-            _has_date = bool(re.match(r"^\d{4}-\d{2}-\d{2}", str(comment_tt)))
-            for _, dt in times:
-                if _has_date:
-                    if (dt.year, dt.month, dt.day, dt.hour, dt.minute) == (
-                            cdt.year, cdt.month, cdt.day, cdt.hour, cdt.minute):
-                        return True
-                else:
-                    if (dt.hour, dt.minute) == (cdt.hour, cdt.minute):
-                        return True
-            return False
-        if _matches(times):
-            return True
-        if probe.get("partial"):
-            logger.info("部分探测未命中，回退全量解压: %s", comment_tt)
-            probe2 = _diag_gmlogger_main_times(
-                attachments, headers, timeout, bugid, include_non_gmlogger=True,
-                ignore_archive_limit=True, force_full=True)
-            times2 = (probe2.get("main_times") or []) + (probe2.get("all_times") or [])
-            if _matches(times2):
-                return True
-        # 1970 RTC 特殊：无 2026 参考时保留评论时间
-        if cdt.year == 1970 and not any(dt.year >= 2020 for _, dt in times):
-            return True
-    except Exception as e:
-        logger.warning("评论时间 main 校验失败: %s", e)
-    return False
 
 
 def _main_time_in_video_window(candidate: str, attachments: list, headers: dict,
