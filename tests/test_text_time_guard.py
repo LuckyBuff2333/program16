@@ -14,9 +14,38 @@ def issue():
     ]}}
 
 
-def test_text_time_after_capture_falls_back_to_log_name(monkeypatch, issue):
+def test_attachment_name_fallback_requires_hit(monkeypatch, issue):
+    """附件名时间未命中 main 文件名/文本附件内容时不做兜底"""
     monkeypatch.setattr(jc, "_extract_trigger_time_from_issue_impl",
                         lambda *a, **k: ("2026-10-27 21:12:00", "评论"))
+    time_str, source = jc.extract_trigger_time_from_issue(issue, return_source=True)
+    assert time_str == "" and source == "rejected_after_capture"
+
+
+def test_attachment_name_fallback_hit_main_filename(monkeypatch):
+    """附件名时间与 main 文件名时间命中时允许兜底"""
+    monkeypatch.setattr(jc, "_extract_trigger_time_from_issue_impl",
+                        lambda *a, **k: ("2026-10-27 21:12:00", "评论"))
+    issue = {"fields": {"attachment": [
+        {"filename": "gmlogger_2026_10_27_15_23_55.tar.gz", "size": 1},
+        {"filename": "main_2026_10_27_15_23_50.log", "size": 1},
+    ]}}
+    time_str, source = jc.extract_trigger_time_from_issue(issue, return_source=True)
+    assert time_str == "2026-10-27 15:23:55"
+    assert source == "附件名(抓包时间兜底)"
+
+
+def test_attachment_name_fallback_hit_txt_content(monkeypatch):
+    """附件名时间在 txt 类附件内容中命中时允许兜底"""
+    from src.services import server_legacy
+    monkeypatch.setattr(jc, "_extract_trigger_time_from_issue_impl",
+                        lambda *a, **k: ("2026-10-27 21:12:00", "评论"))
+    monkeypatch.setattr(server_legacy, "_diag_read_logcat_text",
+                        lambda *a, **k: "2026-10-27 15:23:55 some log line")
+    issue = {"fields": {"attachment": [
+        {"filename": "gmlogger_2026_10_27_15_23_55.tar.gz", "size": 1},
+        {"filename": "logcat", "content": "https://example.invalid/logcat", "size": 1},
+    ]}}
     time_str, source = jc.extract_trigger_time_from_issue(issue, return_source=True)
     assert time_str == "2026-10-27 15:23:55"
     assert source == "附件名(抓包时间兜底)"

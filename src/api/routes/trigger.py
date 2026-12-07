@@ -176,49 +176,6 @@ def _expand_time_range(issue: dict, base_tt: str) -> list:
     return out
 
 
-def _attachment_name_time_allowed(attachments: list, att_tt: str) -> bool:
-    """附件名兜底只允许：与 main 文件名时间相差 ≤2 分钟。
-
-    - 有完整日期（YYYY-MM-DD HH:MM）→ 验证完整日期+时分，误差≤2分钟
-    - 仅有时间（HH:MM）→ 仅对比时分，不校验日期
-    """
-    if not att_tt:
-        return False
-    from src.services.server_legacy import _diag_parse_entry_time, _ts_parse_datetime
-    import re as _re
-
-    # 判断是否为完整时间（含日期）
-    has_date = bool(_re.match(r'^\d{4}-\d{2}-\d{2}', str(att_tt).strip()))
-
-    for a in attachments or []:
-        fn = (a.get("filename") or "").strip()
-        if "main" not in os.path.basename(fn).lower():
-            continue
-        parsed = _diag_parse_entry_time(fn)
-        if not parsed:
-            continue
-        main_dt = parsed[1]
-
-        if has_date:
-            # 完整时间：解析并对比完整 datetime，误差≤2分钟
-            att_dt = _ts_parse_datetime(str(att_tt)[:19])
-            if not att_dt:
-                continue
-            if abs((main_dt - att_dt).total_seconds()) <= 120:
-                return True
-        else:
-            # 仅时分：提取 HH:MM 对比，忽略日期差异
-            m = _re.match(r'^(\d{1,2}):(\d{2})', str(att_tt).strip())
-            if not m:
-                continue
-            att_h, att_m = int(m.group(1)), int(m.group(2))
-            main_h, main_m = main_dt.hour, main_dt.minute
-            diff_minutes = abs((att_h * 60 + att_m) - (main_h * 60 + main_m))
-            if diff_minutes <= 2:
-                return True
-    return False
-
-
 def _extract_time_common(issue: dict, attachments: list, img_headers: dict,
                          img_to: int, bugid: str, stop_event=None,
                          ignore_archive_limit: bool = False) -> tuple:
