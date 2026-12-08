@@ -1031,6 +1031,40 @@ def _safe_create_records(app_token, table_id, recs):
             return False
 
 
+def _write_vcs_bug_times(items: dict) -> int:
+    """把问题发生时间同步写回 VCS BUG 表；失败不影响云端触发时间写入。"""
+    if not items:
+        return 0
+    try:
+        from src.clients import feishu_client as _fc
+        app_token = "HOARbsrB0aSViFs5AjNchSQ0nAf"
+        table_id = "tblr4oboVbKsV6y1"
+        bugids = [str(k) for k in items]
+        records = _fc.search_bitable_records_by_field(
+            app_token, table_id, "jira号", bugids, field_names=["jira号"], timeout=30)
+        update_recs = []
+        for rec in records:
+            v = (rec.get("fields") or {}).get("jira号")
+            if isinstance(v, dict):
+                v = v.get("text") or v.get("value")
+            if isinstance(v, list):
+                v = "".join(str(x.get("text", "")) if isinstance(x, dict) else str(x) for x in v)
+            jira = str(v or "").strip()
+            if jira in items:
+                update_recs.append({"record_id": rec["record_id"],
+                                    "fields": {"问题发生时间": items[jira]}})
+        updated = 0
+        for i in range(0, len(update_recs), 200):
+            batch = update_recs[i:i + 200]
+            _fc.update_bitable_records(app_token, table_id, batch)
+            updated += len(batch)
+        logger.info("VCS BUG 问题发生时间同步完成: %d/%d", updated, len(items))
+        return updated
+    except Exception as e:
+        logger.warning("VCS BUG 问题发生时间同步失败: %s", e)
+        return 0
+
+
 def _batch_save_trigger_times_to_cloud(items: dict, sources: dict = None, ref_times: dict = None,
                                        precisions: dict = None) -> bool:
     """批量将触发时间写入云端 bitable，优先使用缓存，仅对未命中项加载表数据。
@@ -1172,6 +1206,11 @@ def _batch_save_trigger_times_to_cloud(items: dict, sources: dict = None, ref_ti
     # 批量写入成功后清除云端触发时间批量缓存，确保后续步骤能读到最新数据
     _bitable_bulk_cache.pop("cloud_trigger_cache", None)
     _bitable_bulk_cache.pop("trigger_times_cloud", None)
+    # 云端触发时间写成功后，同步写 VCS BUG；VCS 失败不回滚云端
+    try:
+        _write_vcs_bug_times(items)
+    except Exception as _ve:
+        logger.warning("VCS BUG 同步异常（云端已写入）: %s", _ve)
     return True
 
 

@@ -178,7 +178,8 @@ def _expand_time_range(issue: dict, base_tt: str) -> list:
 
 def _extract_time_common(issue: dict, attachments: list, img_headers: dict,
                          img_to: int, bugid: str, stop_event=None,
-                         ignore_archive_limit: bool = False) -> tuple:
+                         ignore_archive_limit: bool = False,
+                         skip_log_download: bool = False) -> tuple:
     """JQL/手动提取与链接提取共用的触发时间提取链路。
 
     优先级：Closed 评论 → 视频 OCR → 文本 → 图片 OCR → 附件名；
@@ -190,11 +191,18 @@ def _extract_time_common(issue: dict, attachments: list, img_headers: dict,
         _align_time_to_gmlogger, _VIDEO_SUFFIXES, _latest_gmlogger_upload_dt,
         _ts_parse_datetime, _diag_read_logcat_text, _jira_att_auth,
         _is_verification_round, _extract_time_from_archive_video,
+        _extract_raw_time_without_logs,
     )
     from src.clients.jira_client import extract_logcat_time
 
     def _stopped():
         return bool(stop_event is not None and stop_event.is_set())
+
+    if skip_log_download:
+        if _stopped():
+            return "", "stopped"
+        return _extract_raw_time_without_logs(
+            issue, attachments, max(30, min(120, int(img_to or 60))), bugid)
 
     tt, source = "", ""
     # Closed：评论时间优先级最高，前提是日志文件内容命中该时分
@@ -999,6 +1007,7 @@ async def batch_extract_time(request: Request):
     skip_cached = body.get("skip_cached", False)
     filter_ai_preliminary = body.get("filter_ai_preliminary", False)
     ignore_archive_limit = bool(body.get("ignore_archive_limit", False))
+    skip_log_download = bool(body.get("skip_log_download", False))
     # ── 解析输入（JQL 放到 SSE 生成器里执行，先让前端收到 preparing）──
     if not jql and not bugids:
         return _fail("无待提取的 Jira 号（JQL 未匹配或 bugids 为空）")
@@ -1137,7 +1146,8 @@ async def batch_extract_time(request: Request):
                     pass
                 tt, source = _extract_time_common(
                     issue, attachments, _img_headers, img_to, bugid, _stop_event,
-                    ignore_archive_limit=ignore_archive_limit)
+                    ignore_archive_limit=ignore_archive_limit,
+                    skip_log_download=skip_log_download)
                 if source == "stopped":
                     return bugid, "", "stopped", "已停止"
                 if tt:

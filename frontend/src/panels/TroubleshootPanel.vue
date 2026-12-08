@@ -447,6 +447,7 @@
           <div style="margin-bottom:10px;font-size:13px;color:#606266">
             <el-tag size="small" type="info">{{ batchHistory.previewBatchLabel }}</el-tag>
             <span style="margin-left:10px">共 {{ batchHistory.previewRows.length }} 条记录</span>
+            <el-button size="small" style="margin-left:10px" @click="copyPreviewJiraKeys">复制所有Key</el-button>
           </div>
           <el-table :data="batchHistory.previewRows" size="small" stripe max-height="360" v-loading="batchHistory.previewLoading">
             <el-table-column type="index" label="#" width="45"></el-table-column>
@@ -1364,6 +1365,31 @@ export default {
       this.batchHistory.previewBatchLabel = selected ? selected.name : batchToken;
       try { const body = await api(`/api/data/history_batch_preview?batch_token=${encodeURIComponent(batchToken)}`); this.batchHistory.previewRows = (body.data && body.data.rows) || []; }
       catch (_) { this.batchHistory.previewRows = []; } finally { this.batchHistory.previewLoading = false; }
+    },
+    async copyPreviewJiraKeys() {
+      const keys = Array.from(new Set(
+        (this.batchHistory.previewRows || [])
+          .map((r: any) => String(r['jira号'] || '').trim())
+          .filter(Boolean),
+      ));
+      if (!keys.length) {
+        ElMessage.warning('当前预览没有 Jira 号');
+        return;
+      }
+      const text = keys.join(',');
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch (_) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      ElMessage.success(`已复制 ${keys.length} 个 Jira 号`);
     },
     async loadHistoryJira() {
       if (!this.batchHistory.selectedBatches.length) return;

@@ -5746,6 +5746,262 @@ def _extract_time_from_archive_video(issue: dict, attachments: list, headers: di
     return ""
 
 
+def _extract_raw_time_without_logs(issue: dict, attachments: list, timeout: int = 60,
+                                   bugid: str = ""):
+    """跳过日志下载/命中：按既定来源顺序拿第一个时间，不校验 main。
+
+    只读视频/评论/文本/图片；不下载 gmlogger/压缩包。时间只有时分时，
+    用 gmlogger 文件名日期补日期；完整日期时间不拼；无年份补当前年。
+    """
+    import re as _re
+    import tempfile
+    from src.clients import jira_client as _jc
+    from src.clients.jira_client import is_suffixless_logcat as _is_logcat
+
+    def _date_for_time_only():
+        # 参考：视频上传时间（多个视频取最早，避免上传晚的包带偏）
+        _refs = []
+        for a in attachments or []:
+            fn = a.get("filename") or ""
+            if not fn.lower().endswith(_VIDEO_SUFFIXES):
+                continue
+            # 视频文件名里的录制时间优先；没有再用附件上传时间
+            try:
+                _vt = _diag_parse_entry_time(fn)
+                if _vt:
+                    _refs.append(_vt[1])
+                    continue
+            except Exception:
+                pass
+            d = _ts_parse_datetime(str(a.get("created") or "")[:19])
+            if d:
+                _refs.append(d)
+        if not _refs:
+            try:
+                d = _ts_parse_datetime(str((issue.get("fields") or {}).get("created") or "")[:19])
+                if d:
+                    _refs.append(d)
+            except Exception:
+                pass
+
+        def _closest(dates):
+            if not dates:
+                return None
+            if not _refs:
+                return max(dates)
+            return min(dates, key=lambda d: min(abs((d - r).total_seconds()) for r in _refs))
+
+        # 1. gmlogger 文件名日期：取与视频上传时间最接近的一个
+        _gm_dates = []
+        try:
+            for s in _diag_gmlogger_times(attachments or []):
+                d = _ts_parse_datetime(s if isinstance(s, str) else s[0])
+                if d:
+                    _gm_dates.append(d)
+        except Exception:
+            pass
+        if _gm_dates:
+            return _closest(_gm_dates).date()
+        # 2. 其他压缩包文件名日期：同样取最接近
+        _arc_dates = []
+        for a in attachments or []:
+            fn = (a.get("filename") or "").lower()
+            if fn.endswith(_VIDEO_SUFFIXES) or fn.endswith(_IMAGE_SUFFIXES):
+                continue
+            if not fn.endswith((".zip", ".rar", ".7z", ".tar", ".gz", ".001", ".z01")):
+                continue
+            try:
+                t = _diag_parse_entry_time(fn)
+                if t:
+                    _arc_dates.append(t[1])
+            except Exception:
+                pass
+        if _arc_dates:
+            return _closest(_arc_dates).date()
+        # 3. 视频文件名日期
+        _v_dates = []
+        for a in attachments or []:
+            fn = a.get("filename") or ""
+            if fn.lower().endswith(_VIDEO_SUFFIXES):
+                try:
+                    t = _diag_parse_entry_time(fn)
+                    if t:
+                        _v_dates.append(t[1])
+                except Exception:
+                    pass
+        if _v_dates:
+            return _closest(_v_dates).date()
+        # 4. 日志/附件上传日期（最差也不能用今天）
+        _upload_dates = []
+        for a in attachments or []:
+            fn = (a.get("filename") or "").lower()
+            if fn.endswith(_VIDEO_SUFFIXES) or fn.endswith(_IMAGE_SUFFIXES):
+                continue
+            d = _ts_parse_datetime(str(a.get("created") or "")[:19])
+            if d:
+                _upload_dates.append(d.date())
+        if _upload_dates:
+            return max(_upload_dates)
+        # 5. 视频/图片上传日期
+        _media_upload_dates = []
+        for a in attachments or []:
+            d = _ts_parse_datetime(str(a.get("created") or "")[:19])
+            if d:
+                _media_upload_dates.append(d.date())
+        if _media_upload_dates:
+            return max(_media_upload_dates)
+        # 6. issue 创建日期
+        try:
+            d = _ts_parse_datetime(str((issue.get("fields") or {}).get("created") or "")[:19])
+            if d:
+                return d.date()
+        except Exception:
+            pass
+        return None
+
+    def _finalize(raw: str) -> str:
+        raw = str(raw or "").strip()
+        if not raw:
+            return ""
+        # 完整日期时间：不拼日期
+        d = _ts_parse_datetime(raw)
+        if d and _re.search(r'\d{4}[-/]\d{1,2}[-/]\d{1,2}', raw):
+            return d.strftime("%Y-%m-%d %H:%M:%S")
+        # 无年份月日：补当前年
+        m = _re.search(r'(?<!\d)(\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{2})', raw)
+        if m:
+            try:
+                return datetime(datetime.now().year, int(m.group(1)), int(m.group(2)),
+                                int(m.group(3)), int(m.group(4))).strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                pass
+        # 只有时分：用 gmlogger 文件名日期
+        m = _re.search(r'(?<!\d)(\d{1,2}):(\d{2})(?!\d)', raw)
+        if m:
+            day = _date_for_time_only() or datetime.now().date()
+            try:
+                return datetime(day.year, day.month, day.day,
+                                int(m.group(1)), int(m.group(2))).strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return ""
+        return raw
+
+    # 1. Closed 评论
+    try:
+        if (_jc.extract_status(issue) or "").lower() == "closed":
+            tt = _jc.extract_latest_comment_time(issue)
+            if tt:
+                return _finalize(tt), "评论"
+    except Exception:
+        pass
+    # 2. 视频 OCR（不校验 main）
+    videos = [a for a in (attachments or [])
+              if (a.get("filename") or "").lower().endswith(_VIDEO_SUFFIXES)]
+    if videos:
+        try:
+            h, tm = _jira_att_auth()
+            for att in videos:
+                with tempfile.TemporaryDirectory() as tmp:
+                    vp = os.path.join(tmp, "video" + os.path.splitext(att.get("filename") or "")[1])
+                    _stream_download(att.get("content", ""), h, vp, timeout=tm,
+                                     bugid=bugid, filename=att.get("filename") or "video",
+                                     use_cache=True)
+                    frames = _extract_video_frames_gpu(
+                        vp, positions=[0, 1, 2, 8, 9, 10, 15], use_gpu=False) or []
+                    for _sec, frame in frames:
+                        for fn in (_ocr_clock_region, _ocr_top_right_clock,
+                                   lambda f: _ocr_image_text(f, max_new_tokens=64)):
+                            txt = fn(frame) or ""
+                            toks = _valid_time_tokens(txt)
+                            if toks:
+                                _h, _m = toks[0]
+                                return _finalize(f"{_h:02d}:{_m:02d}"), "视频拼接"
+        except Exception as e:
+            logger.warning("跳过日志模式视频 OCR 失败 %s: %s", bugid, e)
+    # 3. 评论区
+    try:
+        tt = _jc.extract_latest_comment_time(issue)
+        if tt:
+            return _finalize(tt), "评论"
+    except Exception:
+        pass
+    # 4. 标题/描述/自定义字段
+    try:
+        tt = _jc.extract_trigger_time_from_issue(issue, skip_attachment=True)
+        if tt:
+            return _finalize(tt), "文本"
+    except Exception:
+        pass
+    # 5. 图片 OCR
+    images = [a for a in (attachments or [])
+              if (a.get("filename") or "").lower().endswith(_IMAGE_SUFFIXES)]
+    if images:
+        try:
+            h, tm = _jira_att_auth()
+            for att in images:
+                with tempfile.TemporaryDirectory() as tmp:
+                    ip = os.path.join(tmp, att.get("filename") or "image.png")
+                    _stream_download(att.get("content", ""), h, ip, timeout=tm,
+                                     bugid=bugid, filename=att.get("filename") or "image",
+                                     use_cache=True)
+                    img = __import__("cv2").imread(ip)
+                    if img is None:
+                        continue
+                    txt = _ocr_image_text(img, max_new_tokens=128) or ""
+                    toks = _valid_time_tokens(txt)
+                    if toks:
+                        _h, _m = toks[0]
+                        return _finalize(f"{_h:02d}:{_m:02d}"), "图片拼接"
+        except Exception as e:
+            logger.warning("跳过日志模式图片 OCR 失败 %s: %s", bugid, e)
+    # 附件名不得作为最终时间来源，只参与日期补全
+    return "", ""
+
+
+def _pick_text_attachment_time(text: str):
+    """txt/log/logcat 时间选择：有"不带年"行时优先不带年；只有"带年"行时用带年。
+
+    从下往上找，返回 (datetime, match_type)；英文日期行视为该附件不可用。
+    """
+    _no_year = re.compile(
+        r'(?<!\d)(?<!\d{4}[-/])(\d{1,2})[-/](\d{1,2})\s+'
+        r'(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?')
+    _year_full = re.compile(
+        r'(?<!\d)(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\s+'
+        r'(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?')
+    _en_date = re.compile(
+        r'\b[A-Za-z]{3,9}\.?\s+\d{1,2}(?:,?\s+\d{4})?\s+\d{1,2}:\d{2}')
+    _year_pick = None
+    for line in reversed(str(text or "").splitlines()):
+        if _en_date.search(line):
+            return None, "英文日期附件不可用"
+        m = _no_year.search(line)
+        if m:
+            try:
+                mo, dd = int(m.group(1)), int(m.group(2))
+                if mo == 1 and dd == 1:
+                    continue
+                return datetime(datetime.now().year, mo, dd,
+                                int(m.group(3)), int(m.group(4)),
+                                int(m.group(5) or 0)), "从下往上无年份补今年"
+            except ValueError:
+                continue
+        if _year_pick is None:
+            ym = _year_full.search(line)
+            if ym:
+                try:
+                    yy, mo, dd = int(ym.group(1)), int(ym.group(2)), int(ym.group(3))
+                    if mo == 1 and dd == 1:
+                        continue
+                    _year_pick = datetime(yy, mo, dd, int(ym.group(4)),
+                                          int(ym.group(5)), int(ym.group(6) or 0))
+                except ValueError:
+                    pass
+    if _year_pick is not None:
+        return _year_pick, "从下往上带年份"
+    return None, ""
+
+
 def _diag_single_text_archive_time(attachments: list, headers: dict,
                                     timeout: int, bugid: str = ""):
     """压缩包内只有一个文本文件时，读取其内容返回最靠下的无年份时间。"""
@@ -5779,18 +6035,9 @@ def _diag_single_text_archive_time(attachments: list, headers: dict,
                         text = z.read(names[0]).decode("utf-8", errors="ignore")
                 if not text:
                     continue
-                _no_year = re.compile(r'(?<!\d)(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})')
-                for line in reversed(text.splitlines()):
-                    if re.search(r'20\d{2}[-/]\d{1,2}[-/]\d{1,2}', line):
-                        continue
-                    m = _no_year.search(line)
-                    if not m:
-                        continue
-                    mo, dd = int(m.group(1)), int(m.group(2))
-                    if mo == 1 and dd == 1:
-                        continue
-                    return datetime(datetime.now().year, mo, dd,
-                                    int(m.group(3)), int(m.group(4)), int(m.group(5)))
+                picked, _ = _pick_text_attachment_time(text)
+                if picked is not None:
+                    return picked
         except Exception as e:
             logger.warning("单文本压缩包解析失败 %s: %s", fn, e)
     return None
@@ -7147,40 +7394,7 @@ def _diag_extract_time_from_video_simple_impl(issue: dict, stop_event=None,
                 continue
             # 从下往上逐行搜索：跳过带年份的行；命中英文日期则判定该附件不可用；
             # 第一行“无年份 月日时分秒”作为参考时间，补当前年份。
-            _text_slice = _raw_text
-            import re as _re
-            _no_year_re = _re.compile(
-                r'(?<!\d)(?<!\d{4}[-/])(\d{1,2})[-/](\d{1,2})\s+'
-                r'(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?'
-            )
-            _year_line_re = _re.compile(r'20\d{2}[-/]\d{1,2}[-/]\d{1,2}')
-            _en_date_re = _re.compile(
-                r'\b[A-Za-z]{3,9}\.?\s+\d{1,2}(?:,?\s+\d{4})?\s+\d{1,2}:\d{2}'
-            )
-            _picked = None
-            _match_type = ""
-            for _line in reversed(_text_slice.splitlines()):
-                if _en_date_re.search(_line):
-                    logger.warning("视频兜底提取(%s)：文本附件 %s 命中英文日期，附件不可用",
-                                   bugid, fn)
-                    _picked = None
-                    break
-                if _year_line_re.search(_line):
-                    continue
-                _m = _no_year_re.search(_line)
-                if not _m:
-                    continue
-                try:
-                    _mo, _dd = int(_m.group(1)), int(_m.group(2))
-                    if _mo == 1 and _dd == 1:
-                        # 01-01 多是 RTC/占位尾部，跳过继续往上找
-                        continue
-                    _picked = datetime(int(_this_year), _mo, _dd,
-                                       int(_m.group(3)), int(_m.group(4)), int(_m.group(5) or 0))
-                    _match_type = "从下往上无年份补今年"
-                    break
-                except ValueError:
-                    continue
+            _picked, _match_type = _pick_text_attachment_time(_raw_text)
             if _picked is not None and _picked not in _known_inner:
                 _t_str = _picked.strftime("%Y-%m-%d %H:%M:%S")
                 _inner_times.append((_t_str, _picked))
