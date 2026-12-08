@@ -522,7 +522,7 @@ _SKIP_ANALYSIS_CATEGORIES = {
     "待分析", "磁盘空间不足", "服务关闭",
     "并发过多", "IT侧服务停止", "接口连接问题", "接口响应问题",
     "分析任务执行超时，跳过排查", "问题重复", "问题未复现",
-    "无gmlogger", "无gmlogger文件",
+    "无gmlogger", "无gmlogger文件", "无日志附件",
     "日志待补充",
     "IP配置错误", "人工取消", "无时间信息", "网络波动",
     "解压问题", "压缩包损坏", "日志不全",
@@ -535,9 +535,9 @@ _SKIP_ANALYSIS_CATEGORIES = {
 _ERROR_TYPE_MAP = {
     "JIRA_API_ERROR": "并发过多",
     "NO_PROBLEM_TIME": "无时间信息",
-    "NO_LOG_ATTACHMENT": "",  # 走深度分析，实际查看Jira附件是否有日志文件
+    "NO_LOG_ATTACHMENT": "无日志附件",
     "ATTACHMENT_INCOMPLETE": "",  # 走深度分析，判断附件是否真的缺失
-    "EXTRACTION_NO_LOG": "",  # 走深度分析，实际查看Jira附件是否有日志文件
+    "EXTRACTION_NO_LOG": "日志不全",
     "EXTRACTION_TIME_FILTERED": "触发时间问题",
     "TIME_FILTER_EMPTY": "触发时间问题",
     "LLM_CALL_FAILED": "待重试",
@@ -554,28 +554,34 @@ _ERROR_TYPE_MAP = {
 
 
 def _diag_pre_classify(err_msg: str, error_class: str = "", error_type: str = "") -> str:
-    """优先按「错误类型」(ErrorType) 精确映射，缺失时回退「错误分类」和「错误信息」文本匹配。
+    """优先按「错误分类」区分无日志具体场景，其次按「错误类型」精确映射，最后回退文本匹配。
 
     返回空串表示需要走正常深度分析。
     """
-    # 0. 最高优先级：ErrorType 精确匹配
-    et = (error_type or "").strip().upper()
-    if et and et in _ERROR_TYPE_MAP:
-        return _ERROR_TYPE_MAP[et]
-
+    # 0. 无日志类按「错误分类」的具体描述优先区分；ErrorType 只在描述缺失时兜底
     msg = (err_msg or "").strip()
     ec = (error_class or "").strip()
+    et = (error_type or "").strip().upper()
+
+    if ec:
+        if "解压后未找到可识别的日志文件" in ec:
+            return "压缩包损坏"
+        if "处理后未找到有效的日志文件" in ec:
+            return "日志不全"
+        if "没有可下载的日志附件" in ec or "无日志附件" in ec:
+            return "无日志附件"
+
+    if et == "NO_LOG_ATTACHMENT":
+        return "无日志附件"
+    if et in ("EXTRACTION_NO_LOG", "ATTACHMENT_INCOMPLETE"):
+        return "日志不全"
+    if et and et in _ERROR_TYPE_MAP:
+        return _ERROR_TYPE_MAP[et]
 
     if ec:
         # 时间过滤为空：归类为触发时间问题，但仍走正常深度分析
         if "时间过滤后日志为空" in ec:
             return "触发时间问题"
-        # 处理后没有有效日志包：走深度分析，实际查看Jira附件是否有日志文件
-        if "处理后未找到有效的日志文件" in ec:
-            return ""
-        # 解压后未找到可识别日志：无gmlogger（附件格式不支持或非日志文件）
-        if "解压后未找到可识别的日志文件" in ec:
-            return "无gmlogger"
         # 日志文件均不在时间范围内：触发时间问题，走深度排查
         if "日志文件均不在时间范围内" in ec:
             return "触发时间问题"
@@ -597,9 +603,6 @@ def _diag_pre_classify(err_msg: str, error_class: str = "", error_type: str = ""
             return "网络波动"
         # 分卷不完整：走深度分析，由深度排查判断附件是否真的缺失
         if "分卷压缩包不完整" in ec:
-            return ""
-        # 没有可下载的日志附件：走深度分析，实际查看Jira附件是否有日志文件
-        if "没有可下载的日志附件" in ec or "无日志附件" in ec:
             return ""
         # 依据人工审核结果：JIRA API 失败 30/31 为并发过多；未预期错误也按并发过多
         if "JIRA API 调用失败" in ec:
@@ -641,7 +644,7 @@ def _diag_pre_classify(err_msg: str, error_class: str = "", error_type: str = ""
     if "未找到问题时间" in msg:
         return "无时间信息"
     if "没有可下载的日志附件" in msg or "无日志附件" in msg:
-        return "无gmlogger"
+        return "无日志附件"
     if "JIRA API 调用失败" in msg:
         return "并发过多"
     if "未预期的错误" in msg:
@@ -687,12 +690,12 @@ def _diag_pre_classify(err_msg: str, error_class: str = "", error_type: str = ""
     # 时间过滤为空：触发时间问题，走正常深度分析
     if "时间过滤后日志为空" in msg:
         return "触发时间问题"
-    # 处理后未找到有效日志：预处理无gmlogger
+    # 处理后未找到有效日志：预处理阶段归为日志不全
     if "处理后未找到有效的日志文件" in msg:
-        return "无gmlogger"
-    # 解压后未找到可识别日志：无gmlogger（附件格式不支持或非日志文件）
+        return "日志不全"
+    # 解压后未找到可识别日志：归为压缩包损坏
     if "解压后未找到可识别的日志文件" in msg:
-        return "无gmlogger"
+        return "压缩包损坏"
     return ""
 
 
@@ -760,12 +763,16 @@ def batch_pre_classify(records: list[dict]) -> dict:
                 category = "问题重复"
             elif "未复现" in human_review or "不复现" in human_review:
                 category = "问题未复现"
+            elif "无日志附件" in human_review:
+                category = "无日志附件"
             elif "无gmlogger" in human_review or "无gmlogger文件" in human_review:
                 category = "无gmlogger"
             elif "gmlogger文件已上传" in human_review:
-                category = "无gmlogger"
+                category = "无日志附件"
             elif "压缩包损坏" in human_review or "日志文件已损坏" in human_review:
                 category = "压缩包损坏"
+            elif "日志不全" in human_review:
+                category = "日志不全"
             elif "磁盘空间不足" in human_review:
                 category = "磁盘空间不足"
             elif "无时间信息" in human_review:
@@ -798,9 +805,9 @@ def batch_pre_classify(records: list[dict]) -> dict:
                     "verify_status": "", "suggested_time": "", "report": report, "done_time": done_time,
                 })
             skip_list.append(entry)
-            if category == "无gmlogger" and not human_review:
+            if category in ("无gmlogger", "无日志附件") and not human_review:
                 auto_review.append({"bugid": bugid, "done_time": done_time,
-                                    "human_reason": "无gmlogger文件"})
+                                    "human_reason": "无日志附件" if category == "无日志附件" else "无gmlogger文件"})
         else:
             entry["needs_analysis"] = True
             need_list.append(entry)

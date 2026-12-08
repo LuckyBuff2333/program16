@@ -382,11 +382,11 @@ def _generate_daily_report_from_table(date_str: str, local_only: bool = False) -
     too_long_threshold = 900  # 15分钟
     excluded_no_gmlogger = 0
 
-    # 无gmlogger 属于测试数据缺失，不计入执行总数/成功/失败/耗时统计
+    # 无日志附件属于测试数据缺失，不计入执行总数/成功/失败/耗时统计
     _kept_rows = []
     for _r in rows:
         _result = (_r.get("分析结果", "") or "").strip()
-        if _result == "失败" and _classify_failure(_r.get("jira号", ""), _r) == "无gmlogger":
+        if _result == "失败" and _classify_failure(_r.get("jira号", ""), _r) in ("无gmlogger", "无日志附件"):
             excluded_no_gmlogger += 1
             continue
         _kept_rows.append(_r)
@@ -558,8 +558,8 @@ def _generate_daily_report(date_str: str, bt_map: dict = None, preloaded_batch: 
             if original_source:
                 row["触发来源"] = original_source
             result = bf.get("分析结果", "")
-            # 无gmlogger 属于测试数据缺失，不计入执行总数/成功/失败/耗时统计
-            if result == "失败" and _classify_failure(jira_no, bf) == "无gmlogger":
+            # 无日志附件属于测试数据缺失，不计入执行总数/成功/失败/耗时统计
+            if result == "失败" and _classify_failure(jira_no, bf) in ("无gmlogger", "无日志附件"):
                 excluded_no_gmlogger += 1
                 continue
             # 解析耗时
@@ -663,10 +663,14 @@ def _review_category(review: str) -> str:
         return "待分析"
     if "时间添加" in review or "时间异常" in review or "触发时间错误" in review or "触发时间问题" in review:
         return "触发时间问题"
-    if "无gmlogger" in review or "无日志附件" in review or "gmlogger文件已上传" in review:
+    if "无日志附件" in review:
+        return "无日志附件"
+    if "无gmlogger" in review or "gmlogger文件已上传" in review:
         return "无gmlogger"
     if "压缩包损坏" in review or "日志文件已损坏" in review:
         return "压缩包损坏"
+    if "日志不全" in review:
+        return "日志不全"
     if "解压" in review or "unrar" in review or "RAR5" in review:
         return "解压问题"
     if "接口无响应" in review:
@@ -752,12 +756,15 @@ def _classify_failure(jira_no: str, bf: dict) -> str:
     # 网络通信失败/超时 → 网络波动
     if "网络通信失败" in err_info or "网络连接超时" in err_info:
         return "网络波动"
-    # 没有可下载的日志附件 → 无gmlogger
-    if "没有可下载的日志附件" in err_info:
-        return "无gmlogger"
-    # 解压后未找到可识别日志 → 无gmlogger
+    # 没有可下载的日志附件 → 无日志附件
+    if "没有可下载的日志附件" in err_info or "无日志附件" in err_info:
+        return "无日志附件"
+    # 解压后未找到可识别日志 → 压缩包损坏
     if "解压后未找到可识别的日志文件" in err_info:
-        return "无gmlogger"
+        return "压缩包损坏"
+    # 处理后未找到有效日志 → 日志不全
+    if "处理后未找到有效的日志文件" in err_info:
+        return "日志不全"
     # 分析报告生成失败 → 并发过多
     if "分析报告生成失败" in err_info:
         return "并发过多"

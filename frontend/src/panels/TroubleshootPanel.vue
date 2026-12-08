@@ -1088,6 +1088,10 @@ export default {
       if (/未复现|不复现/.test(text)) return '问题未复现';
       // 无gmlogger
       if (/无gmlogger|gmlogger文件已上传|无可下载.*日志/.test(t)) return '无gmlogger';
+      // 无日志附件 / 压缩包损坏 / 日志不全
+      if (/无日志附件|没有可下载的日志附件/.test(text)) return '无日志附件';
+      if (/解压后未找到可识别的日志文件|压缩包损坏/.test(text)) return '压缩包损坏';
+      if (/处理后未找到有效的日志文件|日志不全/.test(text)) return '日志不全';
       // 解压问题
       if (/解压|unrar|rar5/.test(t)) return '解压问题';
       // 磁盘空间不足
@@ -1117,7 +1121,7 @@ export default {
         row.category = newCategory;
         // 更新 needs_analysis 标记：跳过类别设为 false
         const skipCats = new Set(['待分析', '磁盘空间不足', '服务关闭', '并发过多', 'IT侧服务停止',
-          '接口连接问题', '接口响应问题', '分析任务执行超时，跳过排查', '问题重复', '问题未复现', '无gmlogger', '日志待补充']);
+          '接口连接问题', '接口响应问题', '分析任务执行超时，跳过排查', '问题重复', '问题未复现', '无gmlogger', '无日志附件', '压缩包损坏', '日志不全', '日志待补充']);
         row.needs_analysis = !skipCats.has(newCategory);
       }
       // 同步到本地诊断缓存，确保下次批量诊断能读到最新值
