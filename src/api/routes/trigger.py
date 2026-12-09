@@ -351,34 +351,34 @@ _ERROR_MAP_TTL = 600
 
 
 def _query_latest_error_mappings(bugids: list) -> dict:
-    """查询数据沉淀表中每个 bugid 最新失败记录的错误分类
+    """查询数据沉淀表中每个 bugid 最新失败记录的分类结果
 
-    映射规则与 wrongstudy/error_classification_logic.md 保持一致：
-    优先按「错误类型」(ErrorType) 精确映射到错误分类，未命中时取「错误分类」字段原值。
+    取该行「错误类型」(ErrorType 英文枚举) 对照 wrongstudy/error_classification_logic.md
+    表格第三列「分类结果」展示；未命中时取「错误分类」字段原值，最后兜底错误类型。
     """
     from src.config import load_config
     from src.clients import feishu_client
     from src.api.routes.shared import bitable_text as _bitable_text
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    # ErrorType → 错误分类（一个 ErrorType 对应多个错误分类时取第一个主值）
-    _ERROR_TYPE_CLASS_MAP = {
-        "JIRA_API_ERROR": "JIRA API 调用失败",
-        "NO_PROBLEM_TIME": "未找到问题时间",
-        "NO_LOG_ATTACHMENT": "没有可下载的日志附件",
-        "ATTACHMENT_INCOMPLETE": "分卷压缩包不完整",
-        "EXTRACTION_NO_LOG": "处理后未找到有效的日志文件",
-        "EXTRACTION_TIME_FILTERED": "时间过滤后日志为空",
-        "TIME_FILTER_EMPTY": "时间过滤后日志为空",
-        "LLM_CALL_FAILED": "模型调用失败",
-        "REPORT_EMPTY": "分析报告生成失败",
-        "ANALYSIS_PARTIAL": "分析完成但包含部分错误",
-        "REPORT_DELIVERY_FAILED": "飞书文档创建或发送失败",
-        "POST_RESULT_FAILED": "JIRA 网关回填分析结果失败",
-        "TASK_TIMEOUT": "JIRA 分析任务执行超时",
-        "TASK_CANCELLED": "分析任务被取消",
-        "NETWORK_TIMEOUT": "网络通信失败",
-        "NETWORK_ERROR": "网络通信失败",
-        "UNEXPECTED_ERROR": "未预期的错误",
+    # ErrorType → 分类结果（取自 error_classification_logic.md 表格第三列）
+    _ERROR_TYPE_RESULT_MAP = {
+        "JIRA_API_ERROR": "待重试",
+        "NO_PROBLEM_TIME": "无时间信息",
+        "NO_LOG_ATTACHMENT": "无日志附件",
+        "ATTACHMENT_INCOMPLETE": "日志不全",
+        "EXTRACTION_NO_LOG": "日志不全",
+        "EXTRACTION_TIME_FILTERED": "触发时间问题",
+        "TIME_FILTER_EMPTY": "触发时间问题",
+        "LLM_CALL_FAILED": "待重试",
+        "REPORT_EMPTY": "待重试",
+        "ANALYSIS_PARTIAL": "待重试",
+        "REPORT_DELIVERY_FAILED": "待重试",
+        "POST_RESULT_FAILED": "待重试",
+        "TASK_TIMEOUT": "待重试",
+        "TASK_CANCELLED": "待重试",
+        "NETWORK_TIMEOUT": "待重试",
+        "NETWORK_ERROR": "待重试",
+        "UNEXPECTED_ERROR": "待重试",
     }
     cfg = load_config().get("feishu_bitable", {})
     app_token = cfg.get("app_token", "")
@@ -422,9 +422,14 @@ def _query_latest_error_mappings(bugids: list) -> dict:
             latest_fields = entries[0][1]
             error_type = _bitable_text(latest_fields.get("错误类型", "")).strip()
             error_class = _bitable_text(latest_fields.get("错误分类", "")).strip()
-            # ErrorType 精确映射优先，未命中取「错误分类」字段原值，最后兜底错误类型
-            out[jira_no] = (_ERROR_TYPE_CLASS_MAP.get(error_type.upper())
-                            or error_class or error_type)
+            et = error_type.upper()
+            # 同一 ErrorType 在 md 中对应多行时，按「错误分类」的具体描述区分（md 无日志类拆分优先级）
+            if et == "NO_LOG_ATTACHMENT" and "解压后未找到可识别的日志文件" in error_class:
+                result = "压缩包损坏"
+            else:
+                result = _ERROR_TYPE_RESULT_MAP.get(et, "")
+            # ErrorType 对照分类结果优先，未命中取「错误分类」字段原值，最后兜底错误类型
+            out[jira_no] = result or error_class or error_type
         with _ERROR_MAP_LOCK:
             if len(_ERROR_MAP_CACHE) > 512:
                 _ERROR_MAP_CACHE.pop(next(iter(_ERROR_MAP_CACHE)))
