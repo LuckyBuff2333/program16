@@ -24,6 +24,9 @@ TABLE_NAME = "播报状态"
 CLAIM_TTL = 1800  # claim 超过 30 分钟未完成，视为该机器已挂，可被接管
 _TABLE_CACHE = {"app_token": "", "table_id": "", "ts": 0.0}
 _TABLE_CACHE_TTL = 3600
+# 本机正在执行播报的 (群ID, 播报日期) 集合：
+# 用于区分「本机上次没跑完（应立即接管）」与「本机正在跑（不能重复抢占）」
+_LOCAL_CLAIMS = set()
 
 FIELDS = [
     {"field_name": "群ID", "type": 1},
@@ -118,6 +121,21 @@ def _age_seconds(updated: str) -> float:
         return float("inf")
 
 
+def mark_local_claim(chat_id: str, date_str: str) -> None:
+    """标记本机正在执行该 (群, 日期) 的播报，防止调度器重复抢占"""
+    _LOCAL_CLAIMS.add((chat_id, date_str))
+
+
+def clear_local_claim(chat_id: str, date_str: str) -> None:
+    """清除本机执行标记（播报结束或异常时调用）"""
+    _LOCAL_CLAIMS.discard((chat_id, date_str))
+
+
+def is_local_claim_running(chat_id: str, date_str: str) -> bool:
+    """判断本机是否正在执行该 (群, 日期) 的播报"""
+    return (chat_id, date_str) in _LOCAL_CLAIMS
+
+
 def get_state(chat_id: str, date_str: str) -> dict:
     """查询 (群, 报告日期) 的播报状态；云端异常抛异常（调用方据此回退）"""
     app_token, table_id = _ensure_table()
@@ -142,14 +160,28 @@ def claim(chat_id: str, date_str: str, time_str: str = "") -> tuple:
             head = existing[0]
             head_status = head["status"]
             head_age = _age_seconds(head["updated"])
+            # 本机正在执行该播报：不能重复抢占，否则会双发
+            if head_status == "claiming" and is_local_claim_running(chat_id, date_str):
+                logger.info("播报状态：本机正在执行 chat=%s date=%s，跳过", chat_id[:12], date_str)
+                return "exists", head["record_id"]
             stale = head_status == "claiming" and head_age > CLAIM_TTL
             # 上次播报失败的记录允许接管重试，避免永远被阻塞
             retryable = head_status == "failed"
-            if not stale and not retryable:
+            # 本机自己抢占过但进程内已无执行标记（上次执行卡住/重启/异常退出）：
+            # 立即接管，不等 CLAIM_TTL。仅在无执行标记时生效，避免正在播报时被重复抢占。
+            own_unfinished = (head_status == "claiming"
+                              and head["machine"] == _machine()
+                              and not is_local_claim_running(chat_id, date_str))
+            if not stale and not retryable and not own_unfinished:
                 logger.info("播报状态：发现已有记录 chat=%s date=%s status=%s age=%.0fs",
                             chat_id[:12], date_str, head_status, head_age)
                 return "exists", head["record_id"]
-            reason = "接管超时 claim" if stale else "接管失败记录重试"
+            if own_unfinished:
+                reason = "接管本机未完成 claim"
+            elif stale:
+                reason = "接管超时 claim"
+            else:
+                reason = "接管失败记录重试"
             feishu_client.update_bitable_records(app_token, table_id, [{
                 "record_id": head["record_id"],
                 "fields": {"状态": "claiming", "机器": _machine(),
@@ -157,6 +189,8 @@ def claim(chat_id: str, date_str: str, time_str: str = "") -> tuple:
             }])
             logger.info("播报状态：%s chat=%s date=%s (原状态=%s, 存活=%.0fs)",
                         reason, chat_id[:12], date_str, head_status, head_age)
+            # 接管成功即登记本机标记，避免同进程调度器下一轮重复抢占
+            mark_local_claim(chat_id, date_str)
             return "claimed", head["record_id"]
         resp = feishu_client.batch_create_records(app_token, table_id, [{
             "fields": {"群ID": chat_id, "播报日期": date_str, "播报时间": time_str,
@@ -177,6 +211,8 @@ def claim(chat_id: str, date_str: str, time_str: str = "") -> tuple:
                 except Exception as e:
                     logger.warning("播报状态：删除落败记录失败: %s", e)
                 return "exists", winner["record_id"]
+        # 新建抢占成功即登记本机标记，避免同进程调度器下一轮重复抢占
+        mark_local_claim(chat_id, date_str)
         return "claimed", my_id
     except Exception as e:
         logger.warning("播报状态：云端不可用，回退本地锁: %s", e)
@@ -203,6 +239,8 @@ def finish(record_id: str, ok: bool, detail: str = "") -> bool:
 
 def record_result(chat_id: str, date_str: str, ok: bool, detail: str = "") -> bool:
     """按 (群, 报告日期) 记录结果：已存在则更新，不存在则新建（手动单次播报用）"""
+    # 播报结束统一入口：无论成功失败都清除本机执行标记，避免标记残留导致永久跳过
+    clear_local_claim(chat_id, date_str)
     try:
         app_token, table_id = _ensure_table()
         rows = _same_day(_rows(app_token, table_id), chat_id, date_str)

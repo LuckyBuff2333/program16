@@ -2424,6 +2424,8 @@ def _bot_daily_broadcast(chat_id: str, date_str: str, is_scheduled: bool) -> boo
     from src.clients import feishu_client
     from src.services import broadcast_state
     sent_ok = False
+    # 登记本机执行标记：避免调度器在播报期间重复抢占同一 (群, 日期)
+    broadcast_state.mark_local_claim(chat_id, date_str)
     try:
         # 计算日期范围用于展示
         report_dates = _get_report_date_range(date_str)
@@ -2473,6 +2475,8 @@ def _bot_daily_broadcast(chat_id: str, date_str: str, is_scheduled: bool) -> boo
         except Exception:
             pass
     finally:
+        # 无论成功失败都清除本机执行标记，否则后续会被误判为「本机正在执行」而永远跳过
+        broadcast_state.clear_local_claim(chat_id, date_str)
         # 跨机器播报状态：成功/失败都落一条，其他机器据此跳过同一天
         try:
             broadcast_state.record_result(chat_id, date_str, sent_ok,
