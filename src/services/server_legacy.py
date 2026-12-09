@@ -5120,26 +5120,57 @@ def _check_archives_corrupted(gm_probe_result: dict, attachments: list) -> bool:
     return has_archive
 
 
-def _probe_archive_main_times(issue: dict) -> list:
-    """探测压缩包内所有 main 文件名的时间，返回 datetime 列表
+def _comment_time_hits_main(issue: dict, comment_tt: str, attachments: list,
+                            headers: dict, timeout: int, bugid: str) -> bool:
+    """时间是否能在压缩包 main 时间中命中（按分钟）
 
-    供 _extract_trigger_time_with_capture_guard 在被抓包校验拒绝后，
-    用包内 main 文件名时间做命中对比；压缩包不可用时返回空列表，由调用方回退到附件名时间。
-    :return: [datetime, ...]
+    - 无压缩包时无法验证，返回 True
+    - 命中集合为包内 main_times + all_times
+    - 部分探测未命中时回退全量解压重试
+    - 1970 RTC 场景在无 2020+ 参考时间时保留
     """
+    cdt = _ts_parse_datetime(str(comment_tt)[:19])
+    if not cdt:
+        return False
+    archives = [a for a in (attachments or [])
+                if (a.get("filename") or "").lower().endswith(
+                    (".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst"))
+                or re.search(r"\.(zip|7z|rar)\.\d+$", (a.get("filename") or "").lower())
+                or re.search(r"\.z\d{1,3}$", (a.get("filename") or "").lower())]
+    if not archives:
+        return True
     try:
-        fields = issue.get("fields") or {}
-        attachments = fields.get("attachment") or []
-        bugid = str(issue.get("key") or "")
-        headers, timeout = _jira_att_auth()
-        gm_probe = _diag_gmlogger_main_times(
-            attachments, headers, timeout, bugid,
-            include_non_gmlogger=True)
-        if gm_probe.get("status") == "ok":
-            return [dt for _, dt in (gm_probe.get("main_times") or [])]
+        probe = _diag_gmlogger_main_times(
+            attachments, headers, timeout, bugid, include_non_gmlogger=True,
+            ignore_archive_limit=True)
+        times = (probe.get("main_times") or []) + (probe.get("all_times") or [])
+        def _matches(times):
+            _has_date = bool(re.match(r"^\d{4}-\d{2}-\d{2}", str(comment_tt)))
+            for _, dt in times:
+                if _has_date:
+                    if (dt.year, dt.month, dt.day, dt.hour, dt.minute) == (
+                            cdt.year, cdt.month, cdt.day, cdt.hour, cdt.minute):
+                        return True
+                else:
+                    if (dt.hour, dt.minute) == (cdt.hour, cdt.minute):
+                        return True
+            return False
+        if _matches(times):
+            return True
+        if probe.get("partial"):
+            logger.info("部分探测未命中，回退全量解压: %s", comment_tt)
+            probe2 = _diag_gmlogger_main_times(
+                attachments, headers, timeout, bugid, include_non_gmlogger=True,
+                ignore_archive_limit=True, force_full=True)
+            times2 = (probe2.get("main_times") or []) + (probe2.get("all_times") or [])
+            if _matches(times2):
+                return True
+        # 1970 RTC 特殊：无 2026 参考时保留评论时间
+        if cdt.year == 1970 and not any(dt.year >= 2020 for _, dt in times):
+            return True
     except Exception as e:
-        logger.warning("_probe_archive_main_times 异常: %s", e)
-    return []
+        logger.warning("评论时间 main 校验失败: %s", e)
+    return False
 
 
 def _diag_gmlogger_main_times(attachments: list, headers: dict, timeout: int, bugid: str = "", include_non_gmlogger: bool = False,
