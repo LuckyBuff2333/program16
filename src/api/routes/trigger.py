@@ -662,9 +662,11 @@ def batch_update_trigger_time(req: BatchUpdateRequest):
                         {"record_id": rec_id, "fields": {_TT_FIELD: new_time}})
                     _trigger_time_bugid_cache[bugid] = (tid, rec_id, new_time)
                 else:
-                    # 无现有记录，新建一条
+                    # 无现有记录，新建一条：必须写入 jira号，否则该记录无法被按 jira号 检索到
                     from src.services.trigger_ops import _build_trigger_write_fields
-                    fields = _build_trigger_write_fields(new_time, "人工修改", "")
+                    fields = {"jira号": bugid,
+                              "提取时间": time.strftime("%Y-%m-%d %H:%M:%S"),
+                              **_build_trigger_write_fields(new_time, "人工修改", "")}
                     _create_recs.append({"bugid": bugid, "fields": fields})
                 success += 1
                 cached_diag = _load_diagnose_cache(bugid)
@@ -695,8 +697,14 @@ def batch_update_trigger_time(req: BatchUpdateRequest):
     if _create_recs:
         first_tid = _get_trigger_time_table_cfg()[1][0]
         try:
-            feishu_client.batch_create_records(
+            created = feishu_client.batch_create_records(
                 app_token, first_tid, _create_recs)
+            # 回填缓存：新建记录的 record_id 可直接复用，避免后续再次全表搜索
+            for rec, item in zip(created.get("records", []), _create_recs):
+                rec_id = rec.get("record_id", "")
+                if rec_id:
+                    _trigger_time_bugid_cache[item["bugid"]] = (
+                        first_tid, rec_id, item["fields"].get(_TT_FIELD, ""))
             logger.info("批量新建问题发生时间: 共 %d 条", len(_create_recs))
         except Exception as e:
             logger.warning("批量新建问题发生时间失败: %s", e)
