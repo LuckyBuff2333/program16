@@ -2095,12 +2095,14 @@ def delete_drive_file(file_token: str, file_type: str = "docx") -> bool:
         return False
 
 
-def list_folder_files(folder_token: str, recursive: bool = False) -> list:
+def list_folder_files(folder_token: str, recursive: bool = False,
+                      deadline_seconds: int = 120) -> list:
     """列出飞书云端文件夹下的文件列表
 
     需要应用权限: drive:drive
     :param folder_token: 文件夹 token
     :param recursive: 是否递归扫描子文件夹
+    :param deadline_seconds: 整个查询的总时限，防止分页异常时无限循环
     :return: [{"token": str, "name": str, "type": str, "created_time": str, "url": str, "folder": str}]
     """
     token = _get_doc_token()
@@ -2114,44 +2116,71 @@ def list_folder_files(folder_token: str, recursive: bool = False) -> list:
     files = []
     sub_folders = []
     page_token = ""
+    import time as _t
+    started = _t.time()
+    # 各重试计数器：按页重置，避免分页过程中累加后提前耗尽重试额度
     auth_attempts = 0  # 认证重试次数，最多 2 次（403→user_token, 401→refresh）
     server_retry = 0  # 服务端 500 重试次数，最多 3 次
     timeout_retries = 0  # 超时重试次数
+    page_count = 0  # 已请求页数
+    max_pages = 100  # 分页上限，防止 page_token 异常导致死循环
     while True:
+        if _t.time() - started > deadline_seconds:
+            logger.warning("列出文件夹文件超时（超过 %ds 总时限）: folder=%s, 已取 %d 个",
+                           deadline_seconds, folder_token[:12], len(files))
+            break
+        if page_count >= max_pages:
+            logger.warning("列出文件夹文件达分页上限 %d: folder=%s, 已取 %d 个",
+                           max_pages, folder_token[:12], len(files))
+            break
+        page_count += 1
         params = {"folder_token": folder_token, "page_size": 200}
         if page_token:
             params["page_token"] = page_token
         try:
-            resp = httpx.get(url, headers=headers, params=params, timeout=60, verify=False)
+            resp = httpx.get(url, headers=headers, params=params, timeout=30, verify=False)
             # 服务端 5xx 错误：等待后重试，最多 3 次
             if resp.status_code >= 500 and server_retry < 3:
                 server_retry += 1
-                import time
-                time.sleep(2 * server_retry)  # 递增等待：2s/4s/6s
+                _t.sleep(2 * server_retry)  # 递增等待：2s/4s/6s
                 page_token = ""  # 重置分页
                 continue
-            # 403 权限不足：尝试切换到 user_access_token
-            if resp.status_code == 403 and auth_attempts < 2:
+            # 403 权限不足：仅在确实拿到 user token 时才切换，否则直接放弃，
+            # 避免反复调用 get_user_access_token() 触发阻塞式刷新
+            if resp.status_code == 403:
+                if auth_attempts >= 2:
+                    logger.warning("列出文件夹文件权限不足（已重试）: folder=%s", folder_token[:12])
+                    break
                 auth_attempts += 1
                 ut = get_user_access_token()
                 if ut:
                     headers = {"Authorization": f"Bearer {ut}"}
                     page_token = ""  # 重置分页，重新开始
                     continue
-                return []
-            # token 过期/无效：刷新 user_access_token 后重试
-            if resp.status_code in (401, 400) and auth_attempts < 2:
+                logger.warning("列出文件夹文件权限不足且无 user token: folder=%s", folder_token[:12])
+                break
+            # token 过期/无效：刷新后重试；刷新失败则直接放弃，不再落到底部抛异常
+            if resp.status_code in (401, 400):
+                if auth_attempts >= 2:
+                    logger.warning("列出文件夹文件认证失败（已重试）: folder=%s", folder_token[:12])
+                    break
                 auth_attempts += 1
                 if _refresh_user_token(force=True):
                     headers = {"Authorization": f"Bearer {get_user_access_token()}"}
                     page_token = ""  # 重置分页
                     continue
+                # 刷新失败：改用 tenant token 重试一次，仍失败则放弃
+                headers = {"Authorization": f"Bearer {_get_doc_token()}"}
+                page_token = ""
+                continue
             resp.raise_for_status()
             data = resp.json()
             if data.get("code") != 0:
                 logger.error("列出文件夹文件失败: %s (code=%s)", data.get("msg"), data.get("code"))
                 break
-            server_retry = 0  # 成功请求，重置服务端重试计数
+            # 成功请求：重置各类重试计数，避免跨页累加
+            server_retry = 0
+            timeout_retries = 0
             items = data.get("data", {}).get("files", [])
             for item in items:
                 f_token = item.get("token", "")
@@ -2170,12 +2199,16 @@ def list_folder_files(folder_token: str, recursive: bool = False) -> list:
                     sub_folders.append((f_token, f_name))
             if not data.get("data", {}).get("has_more", False):
                 break
-            page_token = data.get("data", {}).get("page_token", "")
+            next_token = data.get("data", {}).get("page_token", "")
+            if not next_token or next_token == page_token:
+                # page_token 缺失或未推进：视为分页结束，避免死循环
+                logger.warning("列出文件夹文件分页标记异常，终止: folder=%s", folder_token[:12])
+                break
+            page_token = next_token
         except httpx.TimeoutException:
             timeout_retries += 1
             if timeout_retries <= 2:
-                import time
-                time.sleep(2)
+                _t.sleep(2)
                 continue
             logger.warning("列出文件夹文件超时（重试2次仍失败）: folder=%s", folder_token[:12])
             break
@@ -2183,8 +2216,7 @@ def list_folder_files(folder_token: str, recursive: bool = False) -> list:
             # 网络/DNS 瞬时故障重试
             timeout_retries += 1
             if timeout_retries <= 2:
-                import time
-                time.sleep(3)
+                _t.sleep(3)
                 continue
             logger.warning("列出文件夹文件网络异常（重试2次仍失败）: %s", e)
             break
@@ -2194,7 +2226,7 @@ def list_folder_files(folder_token: str, recursive: bool = False) -> list:
     # 递归扫描子文件夹
     if recursive and sub_folders:
         for sub_token, sub_name in sub_folders:
-            sub_files = list_folder_files(sub_token, recursive=True)
+            sub_files = list_folder_files(sub_token, recursive=True, deadline_seconds=deadline_seconds)
             for sf in sub_files:
                 sf["folder"] = f"{sub_name}/{sf.get('folder', '')}".rstrip("/") if sf.get("folder") else sub_name
             files.extend(sub_files)
