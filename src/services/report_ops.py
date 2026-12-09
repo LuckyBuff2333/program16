@@ -303,6 +303,8 @@ def _generate_daily_report_from_table(date_str: str, local_only: bool = False) -
     bugid_field = cfg.get("bugid_field", "jira号")
     report_field = cfg.get("report_field", "AI分析结果(飞书链接)")
     rows = []
+    # jira号 -> rows 下标，用于同一 Jira 多条记录去重时快速定位
+    rows_index = {}
     # 回归统计：收集报告日期之前的历史 Jira 号，用于判断是否为回归执行
     earliest_date = min(report_dates)
     historical_jiras = set()
@@ -316,7 +318,18 @@ def _generate_daily_report_from_table(date_str: str, local_only: bool = False) -
         logger.info("手动播报：本机执行 Jira 数 = %d", len(local_jiras))
     if app_token and table_id:
         try:
-            records = feishu_client.list_bitable_records(app_token, table_id)
+            # 按日期下界过滤：避免全量拉取上万条记录（实测 15072 条需 6.5 分钟，
+            # 过滤后 367 条仅 5.3 秒）。下界取最早报告日期，覆盖本次统计区间。
+            filter_expr = (f'CurrentValue.[分析开始时间] >= '
+                           f'"{earliest_date} 00:00:00"')
+            try:
+                records = feishu_client.list_bitable_records(
+                    app_token, table_id, filter_expr=filter_expr,
+                    timeout=60, max_network_retries=2, deadline_seconds=240)
+            except Exception as fe:
+                # 过滤查询失败时退回全量，避免因服务端过滤能力异常导致播报中断
+                logger.warning("每日播报：日期过滤查询失败，退回全量查询: %s", fe)
+                records = feishu_client.list_bitable_records(app_token, table_id)
             for rec in records:
                 fields = rec.get("fields", {})
                 completed = _bitable_text(fields.get("分析开始时间", "")).strip()
@@ -328,6 +341,41 @@ def _generate_daily_report_from_table(date_str: str, local_only: bool = False) -
                 # 记录报告日期之前的所有执行 Jira 号（用于回归判断）
                 if completed[:10] < earliest_date and jira_key:
                     historical_jiras.add(jira_key)
+            # 过滤后的记录不含报告日期之前的历史数据，需单独查询回归所需的 Jira 号：
+            # 先从本次记录取出 jira 号，再按号批量反查它们在报告日期之前是否执行过。
+            _today_jiras = set()
+            for rec in records:
+                _f = rec.get("fields", {})
+                _c = _bitable_text(_f.get("分析开始时间", "")).strip()
+                if _c and _c[:10] in date_set:
+                    _k = _bitable_text(_f.get(bugid_field, ""))
+                    if _k:
+                        _today_jiras.add(_k)
+            if _today_jiras:
+                # 飞书过滤表达式有长度上限（实测 202 个条件报 FilterLengthExceedLimit），
+                # 按固定批量分块查询，每块失败不影响其他块。
+                _all_jiras = list(_today_jiras)
+                _CHUNK = 50
+                for _i in range(0, len(_all_jiras), _CHUNK):
+                    _chunk = _all_jiras[_i:_i + _CHUNK]
+                    try:
+                        _conds = [f'CurrentValue.[{bugid_field}] = "{b}"' for b in _chunk]
+                        _expr = (_conds[0] if len(_conds) == 1
+                                 else "OR(" + ",".join(_conds) + ")")
+                        _hist = feishu_client.list_bitable_records(
+                            app_token, table_id, filter_expr=_expr,
+                            timeout=60, max_network_retries=1,
+                            deadline_seconds=120) or []
+                        for rec in _hist:
+                            _f = rec.get("fields", {})
+                            _c = _bitable_text(_f.get("分析开始时间", "")).strip()
+                            _k = _bitable_text(_f.get(bugid_field, ""))
+                            if _k and _c and _c[:10] < earliest_date:
+                                historical_jiras.add(_k)
+                    except Exception as he:
+                        # 单块失败时回归数会偏低，但不阻断播报主流程
+                        logger.warning("每日播报：回归历史查询失败(chunk=%d，回归数可能偏低): %s",
+                                       len(_chunk), he)
             for rec in records:
                 fields = rec.get("fields", {})
                 completed = _bitable_text(fields.get("分析开始时间", "")).strip()
@@ -347,10 +395,14 @@ def _generate_daily_report_from_table(date_str: str, local_only: bool = False) -
                 if local_jiras is not None and row["jira号"] not in local_jiras:
                     continue
                 # 同一 Jira 可能因重试产生多条记录：优先人工审核记录，其次最新完成
-                prev = next((r for r in rows if r.get("jira号") == row["jira号"]), None)
-                if prev is None:
+                # 用字典索引定位已有行，避免每次线性扫描 rows（15072 条时实测 1.13s）
+                jira_key_row = row["jira号"]
+                idx = rows_index.get(jira_key_row)
+                if idx is None:
+                    rows_index[jira_key_row] = len(rows)
                     rows.append(row)
                 else:
+                    prev = rows[idx]
                     prev_review = _bitable_text(prev.get("人工审核结果", "")).strip()
                     cur_review = _bitable_text(row.get("人工审核结果", "")).strip()
                     prev_score = (1 if prev_review and prev_review not in ("-", "None") else 0,
@@ -358,7 +410,7 @@ def _generate_daily_report_from_table(date_str: str, local_only: bool = False) -
                     cur_score = (1 if cur_review and cur_review not in ("-", "None") else 0,
                                  row.get("分析开始时间", ""))
                     if cur_score > prev_score:
-                        rows[rows.index(prev)] = row
+                        rows[idx] = row
         except Exception as e:
             logger.warning("每日播报：数据沉淀查询失败: %s", e)
 
