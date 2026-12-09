@@ -35,9 +35,18 @@ CACHE_DIR = os.path.join(PROJECT_ROOT, "data", "media_cache", "attachments")
 VIDEO_CACHE_DIR = os.path.join(PROJECT_ROOT, "data", "media_cache", "videos")
 PROJECT_TEMP_DIR = os.path.join(PROJECT_ROOT, "data", "media_cache")  # 项目专用临时目录，不影响系统 /tmp
 CACHE_TTL_SECONDS = 7 * 24 * 60 * 60            # 缓存有效期 7 天，超过自动删除
-MAX_CACHE_BYTES = 5 * 1024 * 1024 * 1024        # 缓存目录总量上限 5GB（超出按最旧删除）
+# 缓存总量上限：已取消（原先 5GB）。大体积 rar 分卷场景下该上限会误删仍在使用的附件，
+# 过期控制完全交由 CACHE_TTL_SECONDS，不再做容量裁剪。
+MAX_CACHE_BYTES = 0                             # 0 表示不启用容量上限
 _CLEANUP_INTERVAL = 7 * 24 * 60 * 60            # 维护清理间隔 7 天，仅在启动时执行
 _CLEANUP_TS_FILE = os.path.join(PROJECT_ROOT, "data", ".last_maintenance_ts")
+_CLEANUP_RETRY_TS_FILE = os.path.join(PROJECT_ROOT, "data", ".last_cleanup_retry_ts")
+
+# 自动清理仅在本机生效：避免改动影响其他部署环境
+CLEANUP_ENABLED_HOSTS = {"aiagentladt-HP-Z8-G5-Workstation-Desktop-PC"}
+CLEANUP_MAX_ATTEMPTS = 3                        # 单次维护内单项清理的最大尝试次数
+CLEANUP_RETRY_DELAY = 2.0                       # 相邻两次尝试的间隔（秒）
+CLEANUP_RETRY_INTERVAL = 30 * 60                # 清理失败后的下次重试间隔（30 分钟）
 
 
 class AttachmentLimitError(RuntimeError):
@@ -168,12 +177,16 @@ def _cache_store(url: str, filename: str, src_path: str) -> None:
 
 
 def prune_cache(ttl_seconds: int = CACHE_TTL_SECONDS) -> int:
-    """清理过期缓存 + 控制总容量，返回删除数量"""
+    """清理过期缓存，返回删除数量。
+
+    容量上限已取消（MAX_CACHE_BYTES=0），过期控制完全依赖 ttl_seconds，
+    避免大体积 rar 分卷场景下误删仍在使用的附件。
+    """
     if not os.path.isdir(CACHE_DIR):
         return 0
     removed = 0
+    failed = 0
     now = time.time()
-    alive = []
     for name in os.listdir(CACHE_DIR):
         path = os.path.join(CACHE_DIR, name)
         try:
@@ -182,43 +195,60 @@ def prune_cache(ttl_seconds: int = CACHE_TTL_SECONDS) -> int:
             if now - os.path.getmtime(path) > ttl_seconds:
                 os.remove(path)
                 removed += 1
-            else:
-                alive.append((os.path.getmtime(path), os.path.getsize(path), path))
-        except OSError:
+        except OSError as e:
+            # 单个文件失败不中断整批清理，保留失败计数供上层判定重试
+            failed += 1
+            logger.warning("附件缓存删除失败（已跳过）: %s, 原因: %s", path, e)
             continue
-    # 容量上限：按修改时间从旧到新删，直到回落到上限以内
-    total = sum(size for _, size, _ in alive)
-    if total > MAX_CACHE_BYTES:
-        for _, size, path in sorted(alive):
-            if total <= MAX_CACHE_BYTES:
-                break
-            try:
-                os.remove(path)
-                total -= size
-                removed += 1
-            except OSError:
-                continue
-    if removed:
-        logger.info("已清理附件缓存 %d 个（当前占用 %.0fMB）",
-                    removed, max(total, 0) / 1024 / 1024)
+    if removed or failed:
+        logger.info("附件缓存清理完成：删除 %d 个，失败 %d 个", removed, failed)
     return removed
 
 
-def _read_last_maintenance_ts() -> float:
-    """读取上次维护时间戳"""
+def _cleanup_enabled_on_host() -> bool:
+    """判断当前主机是否启用自动清理（仅本机生效）"""
     try:
-        if os.path.isfile(_CLEANUP_TS_FILE):
-            return float(open(_CLEANUP_TS_FILE).read().strip())
+        import socket
+        return socket.gethostname() in CLEANUP_ENABLED_HOSTS
+    except Exception:
+        # 拿不到主机名时保守处理：不执行自动清理
+        return False
+
+
+def _run_with_retry(func, label: str) -> tuple:
+    """带退避重试地执行清理函数。
+
+    :return: (是否完全成功, 累计删除数量)
+    """
+    total_removed = 0
+    for attempt in range(1, CLEANUP_MAX_ATTEMPTS + 1):
+        try:
+            total_removed += func()
+            return True, total_removed
+        except Exception as e:
+            logger.warning("%s 第 %d/%d 次尝试失败: %s",
+                           label, attempt, CLEANUP_MAX_ATTEMPTS, e)
+            if attempt < CLEANUP_MAX_ATTEMPTS:
+                time.sleep(CLEANUP_RETRY_DELAY)
+    logger.error("%s 连续 %d 次尝试均失败，等待下次维护重试", label, CLEANUP_MAX_ATTEMPTS)
+    return False, total_removed
+
+
+def _read_ts(path: str) -> float:
+    """读取时间戳文件，异常时返回 0"""
+    try:
+        if os.path.isfile(path):
+            return float(open(path).read().strip())
     except (OSError, ValueError):
         pass
     return 0.0
 
 
-def _write_last_maintenance_ts() -> None:
-    """写入当前维护时间戳"""
+def _write_ts(path: str) -> None:
+    """写入当前时间戳"""
     try:
-        os.makedirs(os.path.dirname(_CLEANUP_TS_FILE), exist_ok=True)
-        with open(_CLEANUP_TS_FILE, "w") as f:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
             f.write(str(time.time()))
     except OSError:
         pass
@@ -249,17 +279,41 @@ def cleanup_stale_temp(hours: int = 24) -> int:
 def maintenance() -> None:
     """启动时维护：清理过期缓存与残留临时目录。
 
-    仅在启动时执行一次，每 7 天触发一次（通过时间戳文件记录上次执行时间）。
-    距上次清理不足 7 天则跳过。
+    行为说明：
+    - 仅在 CLEANUP_ENABLED_HOSTS 列出的主机上执行，其他环境保持原有行为不变
+    - 正常情况每 7 天触发一次（时间戳文件记录上次执行时间）
+    - 单项清理失败时原地重试最多 CLEANUP_MAX_ATTEMPTS 次（间隔 CLEANUP_RETRY_DELAY）
+    - 重试仍失败则不写入维护时间戳，改为记录重试时间戳，30 分钟后再次尝试，
+      避免因一次偶发失败（如文件被占用）而把清理推迟到下一个 7 天周期
     """
-    now = time.time()
-    last_ts = _read_last_maintenance_ts()
-    if now - last_ts < _CLEANUP_INTERVAL:
-        logger.info("距上次维护不足 %d 天，跳过清理", _CLEANUP_INTERVAL // 86400)
+    if not _cleanup_enabled_on_host():
         return
-    _write_last_maintenance_ts()
-    prune_cache()
-    cleanup_stale_temp()
+
+    now = time.time()
+    last_ts = _read_ts(_CLEANUP_TS_FILE)
+    if now - last_ts < _CLEANUP_INTERVAL:
+        # 未到周期；若上次清理失败过，则按较短间隔补偿重试
+        if now - _read_ts(_CLEANUP_RETRY_TS_FILE) < CLEANUP_RETRY_INTERVAL:
+            return
+        logger.info("检测到上次清理未完成，启动补偿重试")
+
+    cache_ok, cache_removed = _run_with_retry(prune_cache, "附件缓存清理")
+    temp_ok, temp_removed = _run_with_retry(cleanup_stale_temp, "临时目录清理")
+
+    if cache_ok and temp_ok:
+        _write_ts(_CLEANUP_TS_FILE)
+        # 清理成功后清空重试标记
+        try:
+            if os.path.isfile(_CLEANUP_RETRY_TS_FILE):
+                os.remove(_CLEANUP_RETRY_TS_FILE)
+        except OSError:
+            pass
+        logger.info("维护清理完成：附件缓存 %d 个，临时目录 %d 个", cache_removed, temp_removed)
+    else:
+        # 失败时不推进维护时间戳，仅记录重试时间，等待补偿重试
+        _write_ts(_CLEANUP_RETRY_TS_FILE)
+        logger.error("维护清理未完全成功（缓存=%s, 临时目录=%s），将在 %d 分钟后重试",
+                     cache_ok, temp_ok, CLEANUP_RETRY_INTERVAL // 60)
 
 
 _DOWNLOAD_SEM = None
