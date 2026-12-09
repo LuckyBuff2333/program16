@@ -399,7 +399,7 @@ _TASK_OVERVIEW_HISTORY_TTL = 72 * 3600  # 历史日期：72 小时，查询时�
 _TASK_ERROR_TYPE_CN = {
     "TIME_FILTER_EMPTY": "触发时间问题",
     "NO_LOG_ATTACHMENT": "无日志附件",
-    "EXTRACTION_NO_LOG": "无日志附件",
+    "EXTRACTION_NO_LOG": "日志不全",
     "ATTACHMENT_INCOMPLETE": "日志不全",
     "LLM_CALL_FAILED": "模型调用失败",
     "JIRA_API_ERROR": "JIRA接口异常",

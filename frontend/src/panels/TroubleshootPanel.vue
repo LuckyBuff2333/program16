@@ -447,6 +447,7 @@
           <div style="margin-bottom:10px;font-size:13px;color:#606266">
             <el-tag size="small" type="info">{{ batchHistory.previewBatchLabel }}</el-tag>
             <span style="margin-left:10px">共 {{ batchHistory.previewRows.length }} 条记录</span>
+            <el-button size="small" style="margin-left:10px" @click="copyPreviewJiraKeys">复制所有Key</el-button>
           </div>
           <el-table :data="batchHistory.previewRows" size="small" stripe max-height="360" v-loading="batchHistory.previewLoading">
             <el-table-column type="index" label="#" width="45"></el-table-column>
@@ -1088,6 +1089,10 @@ export default {
       if (/未复现|不复现/.test(text)) return '问题未复现';
       // 无gmlogger
       if (/无gmlogger|gmlogger文件已上传|无可下载.*日志/.test(t)) return '无gmlogger';
+      // 无日志附件 / 压缩包损坏 / 日志不全
+      if (/无日志附件|没有可下载的日志附件/.test(text)) return '无日志附件';
+      if (/解压后未找到可识别的日志文件|压缩包损坏/.test(text)) return '压缩包损坏';
+      if (/处理后未找到有效的日志文件|日志不全/.test(text)) return '日志不全';
       // 解压问题
       if (/解压|unrar|rar5/.test(t)) return '解压问题';
       // 磁盘空间不足
@@ -1117,7 +1122,7 @@ export default {
         row.category = newCategory;
         // 更新 needs_analysis 标记：跳过类别设为 false
         const skipCats = new Set(['待分析', '磁盘空间不足', '服务关闭', '并发过多', 'IT侧服务停止',
-          '接口连接问题', '接口响应问题', '分析任务执行超时，跳过排查', '问题重复', '问题未复现', '无gmlogger', '日志待补充']);
+          '接口连接问题', '接口响应问题', '分析任务执行超时，跳过排查', '问题重复', '问题未复现', '无gmlogger', '无日志附件', '压缩包损坏', '日志不全', '日志待补充']);
         row.needs_analysis = !skipCats.has(newCategory);
       }
       // 同步到本地诊断缓存，确保下次批量诊断能读到最新值
@@ -1360,6 +1365,31 @@ export default {
       this.batchHistory.previewBatchLabel = selected ? selected.name : batchToken;
       try { const body = await api(`/api/data/history_batch_preview?batch_token=${encodeURIComponent(batchToken)}`); this.batchHistory.previewRows = (body.data && body.data.rows) || []; }
       catch (_) { this.batchHistory.previewRows = []; } finally { this.batchHistory.previewLoading = false; }
+    },
+    async copyPreviewJiraKeys() {
+      const keys = Array.from(new Set(
+        (this.batchHistory.previewRows || [])
+          .map((r: any) => String(r['jira号'] || '').trim())
+          .filter(Boolean),
+      ));
+      if (!keys.length) {
+        ElMessage.warning('当前预览没有 Jira 号');
+        return;
+      }
+      const text = keys.join(',');
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch (_) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      ElMessage.success(`已复制 ${keys.length} 个 Jira 号`);
     },
     async loadHistoryJira() {
       if (!this.batchHistory.selectedBatches.length) return;

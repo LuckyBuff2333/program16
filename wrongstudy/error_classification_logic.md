@@ -46,9 +46,10 @@ flowchart TD
 |---|---|---|---|---|
 | `JIRA_API_ERROR` | JIRA API 调用失败 | 待重试 | 待重试 | ❌ 跳过 |
 | `NO_PROBLEM_TIME` | 未找到问题时间 | 无时间信息 | 无时间信息 | ❌ 跳过 |
-| `NO_LOG_ATTACHMENT` | 没有可下载的日志附件 / 无日志附件 | 无gmlogger | 无gmlogger文件 | ✅ 先查看Jira附件中是否有日志相关文件，有则深度分析，无则跳过 |
+| `NO_LOG_ATTACHMENT` | 没有可下载的日志附件 / 无日志附件 | 无日志附件 | 无日志附件 | ❌ 无需深度分析 |
+| `NO_LOG_ATTACHMENT` | 解压后未找到可识别的日志文件 | 压缩包损坏 | 压缩包损坏 | ❌ 无需深度分析 |
 | `ATTACHMENT_INCOMPLETE` | 分卷压缩包不完整 | 日志不全 | 日志不全 | ✅ 先查看压缩包分卷是否真的不完整，不完整归类为日志不全，完整则走深度分析 |
-| `EXTRACTION_NO_LOG` | 处理后未找到有效的日志文件 | 无gmlogger | 无gmlogger文件 | ✅ 先查看Jira附件中是否有日志相关文件，有则深度分析，无则跳过 |
+| `EXTRACTION_NO_LOG` | 处理后未找到有效的日志文件 | 日志不全 | 日志不全 | ❌ 无需深度分析 |
 | `EXTRACTION_TIME_FILTERED` | 时间过滤后日志为空 / 日志文件均不在时间范围内 | 触发时间问题 | 时间添加为xxx | ✅ 深度排查 |
 | `TIME_FILTER_EMPTY` | 时间过滤后日志为空 | 触发时间问题 | 时间添加为xxx | ✅ 深度排查 |
 | `LLM_CALL_FAILED` | 模型调用失败 / adjudication/reasoning 失败 | 待重试 | 待重试 | ❌ 跳过，无需分析 |
@@ -71,8 +72,8 @@ flowchart TD
 | 错误分类字段值 | 对应 ErrorType | 分类结果 | 是否深度分析 |
 |---|---|---|---|
 | 时间过滤后日志为空 | `EXTRACTION_TIME_FILTERED` / `TIME_FILTER_EMPTY` | 触发时间问题 | ✅ 继续深度分析 |
-| 处理后未找到有效的日志文件 | `EXTRACTION_NO_LOG` | 无gmlogger | ✅ 先查看是否有日志相关文件，有则深度分析，无则跳过 |
-| 解压后未找到可识别的日志文件 | `NO_LOG_ATTACHMENT` | 无gmlogger | ✅ 先查看是否有日志相关文件，有则深度分析，无则跳过 |
+| 处理后未找到有效的日志文件 | `EXTRACTION_NO_LOG` | 日志不全 | ❌ 跳过，无需深度分析 |
+| 解压后未找到可识别的日志文件 | `NO_LOG_ATTACHMENT` | 压缩包损坏 | ❌ 跳过，无需深度分析 |
 | 日志文件均不在时间范围内 | `EXTRACTION_TIME_FILTERED` | 触发时间问题 | ✅ 深度排查 |
 | JIRA 分析任务执行超时/网关超时 | `TASK_TIMEOUT` | 待人工排查 | ❌ 跳过，查 app.log |
 | adjudication/reasoning 失败 | `LLM_CALL_FAILED` | 待人工排查 | ❌ 跳过，查 app.log |
@@ -81,7 +82,7 @@ flowchart TD
 | 未找到问题时间 | `NO_PROBLEM_TIME` | 无时间信息 | ❌ 跳过 |
 | 网络通信失败 / 网络连接超时 | `NETWORK_TIMEOUT` / `NETWORK_ERROR` | 待重试 | ❌ 跳过 |
 | 分卷压缩包不完整 | `ATTACHMENT_INCOMPLETE` | 日志不全 | ✅ 先查看压缩包分卷是否完整，不完整归类为日志不全，完整则走深度分析 |
-| 没有可下载的日志附件 / 无日志附件 | `NO_LOG_ATTACHMENT` | 无gmlogger | ✅ 先查看是否有日志相关文件，有则深度分析，无则跳过 |
+| 没有可下载的日志附件 / 无日志附件 | `NO_LOG_ATTACHMENT` | 无日志附件 | ❌ 跳过，无需深度分析 |
 | JIRA API 调用失败 | `JIRA_API_ERROR` | 待重试 | ❌ 跳过 |
 | 未预期的错误 | `UNEXPECTED_ERROR` | 待重试 | ❌ 跳过 |
 | 分析完成但包含部分错误 | `ANALYSIS_PARTIAL` | 待重试 | ❌ 跳过，无需分析 |
@@ -97,6 +98,8 @@ flowchart TD
 | 错误分类、错误类型、错误信息都为空 | — | 服务关闭 | ❌ 跳过 |
 
 > `无gmlogger` 与 `无gmlogger文件` 已合并，统一使用 `无gmlogger`。
+>
+> 无日志类拆分优先级：**先看「错误分类」的具体描述**（解压后→压缩包损坏、处理后→日志不全、没有可下载→无日志附件），描述缺失时才用 ErrorType 默认值；数据里存在 `EXTRACTION_NO_LOG` 搭配“解压后未找到可识别的日志文件”的历史组合，以具体描述为准。
 
 ### 每日播报待办跟进规则
 
@@ -109,7 +112,7 @@ flowchart TD
 | **待重试** | **✅ 进** | **需重新执行分析** |
 | 未审核的失败记录 | ✅ 进 | 尚未人工排查，需关注 |
 | 并发过多 / IT侧服务停止 / 服务关闭 | ❌ 不进 | 环境/服务问题，自动恢复 |
-| 无gmlogger / 压缩包损坏 | ❌ 不进 | 无日志可分析 |
+| 无gmlogger / 无日志附件 / 压缩包损坏 / 日志不全 | ❌ 不进 | 无日志可分析 |
 | 磁盘空间不足 | ❌ 不进 | 运维环境问题 |
 | 问题重复 / 问题未复现 | ❌ 不进 | 无需跟进 |
 | 解压问题 / IP配置错误 / 人工取消 / 无时间信息 / 网络波动 | ❌ 不进 | 已知原因或环境问题 |
@@ -124,13 +127,13 @@ flowchart TD
 | 错误分类 | 失败数 | 映射分类 | 是否深度分析 |
 |---|---:|---|---|
 | 时间过滤后日志为空 | 930 | 触发时间问题 | ✅ |
-| 处理后未找到有效的日志文件 | 167 | 无gmlogger | ✅ 先查看是否有日志文件 |
+| 处理后未找到有效的日志文件 | 167 | 日志不全 | ✅ 先查看是否有日志文件 |
 | `[Errno 28] No space left on device` | 124 | 磁盘空间不足 | ❌ |
 | JIRA 分析任务执行超时或被取消 | 111 | 待人工排查 | ❌ |
-| 没有可下载的日志附件 | 82 | 无gmlogger | ✅ 先查看是否有日志文件 |
+| 没有可下载的日志附件 | 82 | 无日志附件 | ✅ 先查看是否有日志文件 |
 | 分析报告生成失败 | 49 | 待重试 | ❌ |
 | 服务有报错 | 49 | 服务关闭 | ❌ |
-| 解压后未找到可识别的日志文件 | 48 | 无gmlogger | ✅ 先查看是否有日志文件 |
+| 解压后未找到可识别的日志文件 | 48 | 压缩包损坏 | ✅ 先查看是否有日志文件 |
 | （空） | 40 | 服务关闭 | ❌ |
 | 模型调用失败 | 34 | 待重试 | ❌ |
 | JIRA API 调用失败 | 31 | 待重试 | ❌ |
@@ -184,7 +187,7 @@ flowchart TD
 - **核心变更**：
   1. 优先读 `错误分类`，空或未识别时回退 `错误信息`；
   2. `时间过滤后日志为空` → `触发时间问题`，保留正常深度分析；
-  3. `处理后未找到有效的日志文件`、`没有可下载的日志附件` → `无gmlogger`，并合并 `无gmlogger` / `无gmlogger文件`；
+   3. `处理后未找到有效的日志文件` → `日志不全`；`解压后未找到可识别的日志文件` → `压缩包损坏`；`没有可下载的日志附件` → `无日志附件`；保留 `无gmlogger` / `无gmlogger文件` 历史兼容；
   4. JIRA 分析/网关超时、adjudication、reasoning 第N轮 → `待人工排查`，不自动分析；
   5. 504/502/503/500 → `IP配置错误`；分析任务被取消 → `人工取消`；未找到问题时间 → `无时间信息`；网络通信失败/超时 → `网络波动`；
   6. 根据人工审核结果：`JIRA API 调用失败`（30/31 为并发过多）→ `并发过多`；`未预期的错误` → `并发过多`；`分析完成但包含部分错误` 以后不再产生，不单独处理；
@@ -252,3 +255,20 @@ flowchart TD
 - **实现文件**：`src/services/troubleshoot_service.py`、`src/services/report_ops.py`、`src/services/server_legacy.py`、`src/api/routes/troubleshoot.py`、`src/api/routes/testing.py`、`src/api/routes/shared.py`、`src/schemas/troubleshoot.py`、`frontend/src/panels/TroubleshootPanel.vue`、`frontend/src/panels/JiraLookupPanel.vue`
 
 </details>
+
+<details>
+<summary><b>8. 无日志类错误最终分类拆分（2026-12-08）</b></summary>
+
+- **背景**：原逻辑将“无gmlogger”相关错误合并为一类，下游无法区分是无附件、压缩包损坏还是日志内容不全。
+- **核心变更**：
+  1. `没有可下载的日志附件 / 无日志附件` → `无日志附件`；
+  2. `解压后未找到可识别的日志文件`（`NO_LOG_ATTACHMENT`）→ `压缩包损坏`；
+  3. `处理后未找到有效的日志文件`（`EXTRACTION_NO_LOG`）→ `日志不全`；
+  4. `_ERROR_TYPE_MAP`：`NO_LOG_ATTACHMENT` 默认映射 `无日志附件`，`EXTRACTION_NO_LOG` 默认映射 `日志不全`；同时 `_diag_pre_classify` 先按「错误分类」区分同名 ErrorType 的具体场景；
+  5. `_SKIP_ANALYSIS_CATEGORIES` 增加 `无日志附件`，与原有 `压缩包损坏`、`日志不全` 一起跳过深度分析；
+  6. `_review_category`、`_classify_failure`、前端 `TroubleshootPanel.vue` 自动归类、任务总览错误类型展示同步更新；
+  7. 历史 `无gmlogger` / `无gmlogger文件` 保留兼容，不再作为新数据的最终分类。
+- **实现文件**：`src/services/troubleshoot_service.py`、`src/services/report_ops.py`、`src/api/routes/report.py`、`frontend/src/panels/TroubleshootPanel.vue`、`wrongstudy/error_classification_logic.md`
+
+</details>
+

@@ -33,6 +33,7 @@
       <el-checkbox v-model="skipCached">跳过已有缓存</el-checkbox>
       <el-checkbox v-model="filterAiPreliminary">过滤AI初步分析结果</el-checkbox>
       <el-checkbox v-model="ignoreArchiveLimit">忽略压缩包大小限制</el-checkbox>
+      <el-checkbox v-model="skipLogDownload">跳过日志下载</el-checkbox>
       <el-button type="primary" :loading="running" :disabled="!jql && !manualBugids" @click="startExtract">开始提取</el-button>
       <el-button type="danger" :disabled="!running" @click="stopExtract">停止</el-button>
       <span v-if="statusMsg" style="font-size:13px;color:#606266">{{ statusMsg }}</span>
@@ -323,15 +324,17 @@
                   placeholder="选择/输入时间" style="width:200px" :disabled="timeEdit.saving"></el-date-picker>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="90" align="center">
+            <el-table-column label="操作" width="64" align="center">
               <template #default="{ row }">
                 <el-button link type="primary" :disabled="timeEdit.saving || !row.current_time"
                   @click="row.new_time = row.current_time">恢复</el-button>
               </template>
             </el-table-column>
-            <el-table-column label="最新错误映射" width="140">
+            <!-- 固定宽度：刚好容纳最长错误分类（JIRA 网关回填分析结果失败），超出则省略号 -->
+            <el-table-column label="最新错误映射" width="210">
               <template #default="{ row }">
-                <el-tag v-if="row.error_mapping" type="danger" size="small">{{ row.error_mapping }}</el-tag>
+                <el-tag v-if="row.error_mapping" type="danger" size="small"
+                  style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ row.error_mapping }}</el-tag>
                 <span v-else style="color:#c0c4cc;font-size:12px">-</span>
               </template>
             </el-table-column>
@@ -379,6 +382,7 @@ export default {
       skipCached: true,
       filterAiPreliminary: true,
       ignoreArchiveLimit: false,
+      skipLogDownload: false,
       running: false,
       abortCtrl: null as AbortController | null,
       lastExtractAt: 0,
@@ -508,6 +512,7 @@ export default {
       body.skip_cached = this.skipCached;
       body.filter_ai_preliminary = this.filterAiPreliminary;
       body.ignore_archive_limit = this.ignoreArchiveLimit;
+      body.skip_log_download = this.skipLogDownload;
 
       this.lastExtractAt = _now;
       this.running = true;

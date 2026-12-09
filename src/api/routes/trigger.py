@@ -130,7 +130,8 @@ def _expand_time_range(issue: dict, base_tt: str) -> list:
 
 def _extract_time_common(issue: dict, attachments: list, img_headers: dict,
                          img_to: int, bugid: str, stop_event=None,
-                         ignore_archive_limit: bool = False) -> tuple:
+                         ignore_archive_limit: bool = False,
+                         skip_log_download: bool = False) -> tuple:
     """JQL/手动提取与链接提取共用的触发时间提取链路。
 
     优先级：Closed 评论 → 视频 OCR → 文本 → 图片 OCR → 附件名；
@@ -142,11 +143,18 @@ def _extract_time_common(issue: dict, attachments: list, img_headers: dict,
         _align_time_to_gmlogger, _VIDEO_SUFFIXES, _latest_gmlogger_upload_dt,
         _ts_parse_datetime, _diag_read_logcat_text, _jira_att_auth,
         _is_verification_round, _extract_time_from_archive_video,
+        _extract_raw_time_without_logs,
     )
     from src.clients.jira_client import extract_logcat_time
 
     def _stopped():
         return bool(stop_event is not None and stop_event.is_set())
+
+    if skip_log_download:
+        if _stopped():
+            return "", "stopped"
+        return _extract_raw_time_without_logs(
+            issue, attachments, max(30, min(120, int(img_to or 60))), bugid)
 
     tt, source = "", ""
     # Closed：评论时间优先级最高，前提是日志文件内容命中该时分
@@ -343,17 +351,34 @@ _ERROR_MAP_TTL = 600
 
 
 def _query_latest_error_mappings(bugids: list) -> dict:
-    """查询数据沉淀表中每个 bugid 最新失败记录的错误分类映射"""
+    """查询数据沉淀表中每个 bugid 最新失败记录的错误分类
+
+    映射规则与 wrongstudy/error_classification_logic.md 保持一致：
+    优先按「错误类型」(ErrorType) 精确映射到错误分类，未命中时取「错误分类」字段原值。
+    """
     from src.config import load_config
     from src.clients import feishu_client
-    from src.services.troubleshoot_service import _diag_pre_classify
     from src.api.routes.shared import bitable_text as _bitable_text
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    # 显示专用映射：_ERROR_TYPE_MAP 中为空的条目（走深度分析）在此给出展示分类
-    _DISPLAY_MAP = {
-        "NO_LOG_ATTACHMENT": "无gmlogger",
-        "EXTRACTION_NO_LOG": "无gmlogger",
-        "ATTACHMENT_INCOMPLETE": "日志不全",
+    # ErrorType → 错误分类（一个 ErrorType 对应多个错误分类时取第一个主值）
+    _ERROR_TYPE_CLASS_MAP = {
+        "JIRA_API_ERROR": "JIRA API 调用失败",
+        "NO_PROBLEM_TIME": "未找到问题时间",
+        "NO_LOG_ATTACHMENT": "没有可下载的日志附件",
+        "ATTACHMENT_INCOMPLETE": "分卷压缩包不完整",
+        "EXTRACTION_NO_LOG": "处理后未找到有效的日志文件",
+        "EXTRACTION_TIME_FILTERED": "时间过滤后日志为空",
+        "TIME_FILTER_EMPTY": "时间过滤后日志为空",
+        "LLM_CALL_FAILED": "模型调用失败",
+        "REPORT_EMPTY": "分析报告生成失败",
+        "ANALYSIS_PARTIAL": "分析完成但包含部分错误",
+        "REPORT_DELIVERY_FAILED": "飞书文档创建或发送失败",
+        "POST_RESULT_FAILED": "JIRA 网关回填分析结果失败",
+        "TASK_TIMEOUT": "JIRA 分析任务执行超时",
+        "TASK_CANCELLED": "分析任务被取消",
+        "NETWORK_TIMEOUT": "网络通信失败",
+        "NETWORK_ERROR": "网络通信失败",
+        "UNEXPECTED_ERROR": "未预期的错误",
     }
     cfg = load_config().get("feishu_bitable", {})
     app_token = cfg.get("app_token", "")
@@ -397,14 +422,9 @@ def _query_latest_error_mappings(bugids: list) -> dict:
             latest_fields = entries[0][1]
             error_type = _bitable_text(latest_fields.get("错误类型", "")).strip()
             error_class = _bitable_text(latest_fields.get("错误分类", "")).strip()
-            err_msg = _bitable_text(latest_fields.get("错误信息", "")).strip()
-            category = _diag_pre_classify(err_msg, error_class, error_type)
-            # 显示映射兜底：ErrorType 在 _ERROR_TYPE_MAP 中为空的条目用显示专用映射
-            if not category:
-                et_upper = error_type.upper()
-                if et_upper in _DISPLAY_MAP:
-                    category = _DISPLAY_MAP[et_upper]
-            out[jira_no] = category or error_type or error_class
+            # ErrorType 精确映射优先，未命中取「错误分类」字段原值，最后兜底错误类型
+            out[jira_no] = (_ERROR_TYPE_CLASS_MAP.get(error_type.upper())
+                            or error_class or error_type)
         with _ERROR_MAP_LOCK:
             if len(_ERROR_MAP_CACHE) > 512:
                 _ERROR_MAP_CACHE.pop(next(iter(_ERROR_MAP_CACHE)))
@@ -939,6 +959,7 @@ async def batch_extract_time(request: Request):
     skip_cached = body.get("skip_cached", False)
     filter_ai_preliminary = body.get("filter_ai_preliminary", False)
     ignore_archive_limit = bool(body.get("ignore_archive_limit", False))
+    skip_log_download = bool(body.get("skip_log_download", False))
     # ── 解析输入（JQL 放到 SSE 生成器里执行，先让前端收到 preparing）──
     if not jql and not bugids:
         return _fail("无待提取的 Jira 号（JQL 未匹配或 bugids 为空）")
@@ -1077,7 +1098,8 @@ async def batch_extract_time(request: Request):
                     pass
                 tt, source = _extract_time_common(
                     issue, attachments, _img_headers, img_to, bugid, _stop_event,
-                    ignore_archive_limit=ignore_archive_limit)
+                    ignore_archive_limit=ignore_archive_limit,
+                    skip_log_download=skip_log_download)
                 if source == "stopped":
                     return bugid, "", "stopped", "已停止"
                 if tt:
