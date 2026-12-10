@@ -286,14 +286,17 @@ export default {
     border-radius: 50%; animation: ld-spin .7s linear infinite; }
   @keyframes ld-spin { to { transform: rotate(360deg); } }
   .ld-text { margin-top: 14px; color: #8a93a6; font-size: 14px; }
+  /* 注意：不要给 grid-template-columns 加 transition —— 那会让主区域（几百行表格）每帧重新布局，
+     收起/展开时整页都在抖。宽度变化走瞬时切换，动效只留给不触发重排的属性（opacity / transform）。 */
   .app-shell { height: 100%; display: grid; grid-template-columns: 248px minmax(0, 1fr); background: var(--shell-canvas);
-    transition: grid-template-columns .25s ease; overflow: hidden; }
+    overflow: hidden; }
   .app-shell.sidebar-collapsed { grid-template-columns: 78px minmax(0, 1fr); }
   .app-sidebar { min-width: 0; display: flex; flex-direction: column; color: #dbe6f5;
     background:
       radial-gradient(circle at 18% 5%, rgba(47,111,237,.22), transparent 28%),
       linear-gradient(180deg, var(--shell-navy) 0%, var(--shell-navy-deep) 100%);
-    border-right: 1px solid rgba(255,255,255,.06); overflow: hidden; }
+    border-right: 1px solid rgba(255,255,255,.06); overflow: hidden;
+    contain: layout paint; }
   .brand { height: 76px; display: flex; align-items: center; gap: 12px; padding: 0 20px;
     border-bottom: 1px solid rgba(255,255,255,.08); box-sizing: border-box; white-space: nowrap; }
   .brand-mark { width: 38px; height: 38px; flex: 0 0 38px; display: grid; place-items: center; border-radius: 11px;
