@@ -300,6 +300,11 @@
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
             <span style="font-weight:600">共 {{ timeEdit.rows.length }} 条，显示 {{ filteredTimeEditRows.length }} 条，待修改 {{ changedTimeRows.length }} 条</span>
             <div style="display:flex;align-items:center;gap:8px">
+              <el-select v-model="timeEdit.problemTimeFilter" size="small" style="width:180px">
+                <el-option label="全部问题时间" value="all"></el-option>
+                <el-option label="有问题发生时间" value="has"></el-option>
+                <el-option label="无问题发生时间" value="none"></el-option>
+              </el-select>
               <el-select v-model="timeEdit.errorMappingFilter" size="small" style="width:170px">
                 <el-option label="全部" value="all"></el-option>
                 <el-option label="有最新错误映射" value="has"></el-option>
@@ -338,6 +343,13 @@
                 <span v-else style="color:#c0c4cc;font-size:12px">-</span>
               </template>
             </el-table-column>
+            <el-table-column label="时间一致性" width="110" align="center">
+              <template #default="{ row }">
+                <el-tag :type="timeConsistency(row) === '一致' ? 'success' : 'danger'" size="small">
+                  {{ timeConsistency(row) }}
+                </el-tag>
+              </template>
+            </el-table-column>
           </el-table>
           <div style="margin-top:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
             <el-button type="success" :loading="timeEdit.saving" :disabled="!changedTimeRows.length" @click="saveCloudTimes">
@@ -348,6 +360,12 @@
             </el-button>
             <el-button type="info" plain size="small" :icon="CopyDocument" :disabled="!timeEditWithTimeCount" @click="copyTimeEditKeys">
               复制有时间Key（{{ timeEditWithTimeCount }}）
+            </el-button>
+            <el-button type="info" plain size="small" :icon="CopyDocument" :disabled="!timeEditWithoutTimeCount" @click="copyTimeEditKeysWithoutTime">
+              复制无时间Key（{{ timeEditWithoutTimeCount }}）
+            </el-button>
+            <el-button type="warning" plain size="small" :icon="CopyDocument" :disabled="!timeEditRetryCount" @click="copyTimeEditRetryKeys">
+              复制待重试Key（{{ timeEditRetryCount }}）
             </el-button>
             <span style="font-size:12px;color:#e6a23c" v-if="changedTimeRows.length">修改仅写回云端，请确认后再保存</span>
           </div>
@@ -418,7 +436,7 @@ export default {
       },
       timeEdit: {
         input: '', rows: [] as any[], loading: false, saving: false, writebackVcsLoading: false, statusMsg: '',
-        errorMappingFilter: 'all', readErrorMapping: false,
+        errorMappingFilter: 'all', problemTimeFilter: 'all', readErrorMapping: false,
       },
     };
   },
@@ -454,17 +472,27 @@ export default {
       });
     },
     filteredTimeEditRows() {
-      const rows = this.timeEdit.rows || [];
+      let rows = this.timeEdit.rows || [];
       if (this.timeEdit.errorMappingFilter === 'has') {
-        return rows.filter((r: any) => !!String(r.error_mapping || '').trim() && r.error_mapping !== '-');
+        rows = rows.filter((r: any) => !!String(r.error_mapping || '').trim() && r.error_mapping !== '-');
+      } else if (this.timeEdit.errorMappingFilter === 'none') {
+        rows = rows.filter((r: any) => !String(r.error_mapping || '').trim() || r.error_mapping === '-');
       }
-      if (this.timeEdit.errorMappingFilter === 'none') {
-        return rows.filter((r: any) => !String(r.error_mapping || '').trim() || r.error_mapping === '-');
+      if (this.timeEdit.problemTimeFilter === 'has') {
+        rows = rows.filter((r: any) => !!(String(r.current_time || '').trim() || String(r.new_time || '').trim()));
+      } else if (this.timeEdit.problemTimeFilter === 'none') {
+        rows = rows.filter((r: any) => !(String(r.current_time || '').trim() || String(r.new_time || '').trim()));
       }
       return rows;
     },
     timeEditWithTimeCount() {
       return this.filteredTimeEditRows.filter((r: any) => r.current_time || r.new_time).length;
+    },
+    timeEditWithoutTimeCount() {
+      return this.filteredTimeEditRows.filter((r: any) => !(r.current_time || r.new_time)).length;
+    },
+    timeEditRetryCount() {
+      return this.timeEdit.rows.filter((r: any) => String(r.error_mapping || '').trim() === '待重试').length;
     },
   },
   deactivated() {
@@ -482,6 +510,24 @@ export default {
       const ids = this.filteredTimeEditRows.filter((r: any) => r.current_time || r.new_time).map((r: any) => r.bugid).filter(Boolean);
       if (!ids.length) return ElMessage.warning('无有时间的记录');
       navigator.clipboard.writeText(ids.join(',')).then(() => ElMessage.success(`已复制 ${ids.length} 个Key`)).catch(() => ElMessage.error('复制失败'));
+    },
+    copyTimeEditKeysWithoutTime() {
+      const ids = this.filteredTimeEditRows.filter((r: any) => !(r.current_time || r.new_time)).map((r: any) => r.bugid).filter(Boolean);
+      if (!ids.length) return ElMessage.warning('无无时间的记录');
+      navigator.clipboard.writeText(ids.join(',')).then(() => ElMessage.success(`已复制 ${ids.length} 个无时间Key`)).catch(() => ElMessage.error('复制失败'));
+    },
+    copyTimeEditRetryKeys() {
+      const ids = this.timeEdit.rows
+        .filter((r: any) => String(r.error_mapping || '').trim() === '待重试')
+        .map((r: any) => r.bugid)
+        .filter(Boolean);
+      if (!ids.length) return ElMessage.warning('无待重试的记录');
+      navigator.clipboard.writeText(ids.join(',')).then(() => ElMessage.success(`已复制 ${ids.length} 个待重试Key`)).catch(() => ElMessage.error('复制失败'));
+    },
+    timeConsistency(row: any) {
+      const analysis = String(row.analysis_problem_time || '').trim().slice(0, 19);
+      const current = String(row.current_time || '').trim().slice(0, 19);
+      return analysis && current && analysis === current ? '一致' : '不一致';
     },
     judgeTagType(judge: string) {
       const map: Record<string, string> = {
@@ -821,7 +867,7 @@ export default {
         const rows = (res.data && res.data.rows) || [];
         this.timeEdit.rows = rows.map((r: any) => ({
           bugid: r.bugid, current_time: r.current_time || '', new_time: r.current_time || '', vcs_time: r.current_time || '',
-          error_mapping: r.error_mapping || '',
+          error_mapping: r.error_mapping || '', analysis_problem_time: r.analysis_problem_time || '',
         }));
         const hit = (res.data && res.data.hit) || 0;
         this.timeEdit.statusMsg = res.message || `读取 ${rows.length} 个，${hit} 个有云端时间`;
@@ -834,7 +880,11 @@ export default {
               method: 'POST', body: JSON.stringify({ bugids }),
             });
             const mappings = (mapRes.data && mapRes.data.mappings) || {};
-            for (const row of this.timeEdit.rows) row.error_mapping = mappings[row.bugid] || '';
+            const analysisTimes = (mapRes.data && mapRes.data.analysis_problem_times) || {};
+            for (const row of this.timeEdit.rows) {
+              row.error_mapping = mappings[row.bugid] || '';
+              row.analysis_problem_time = analysisTimes[row.bugid] || '';
+            }
             this.timeEdit.statusMsg = `读取完成：${rows.length} 个，已加载最新错误映射`;
           } catch (e) {
             this.timeEdit.statusMsg = `云端时间已读取，错误映射加载失败`;

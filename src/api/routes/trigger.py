@@ -359,11 +359,14 @@ _ERROR_MAP_LOCK = threading.Lock()
 _ERROR_MAP_TTL = 600
 
 
-def _query_latest_error_mappings(bugids: list) -> dict:
+def _query_latest_error_mappings(bugids: list, with_meta: bool = False) -> dict:
     """查询数据沉淀表中每个 bugid 最新失败记录的分类结果
 
     取该行「错误类型」(ErrorType 英文枚举) 对照 wrongstudy/error_classification_logic.md
     表格第三列「分类结果」展示；未命中时取「错误分类」字段原值，最后兜底错误类型。
+
+    with_meta=True 时返回 {bugid: {"mapping": 分类, "analysis_problem_time": 分析问题时间}}，
+    否则保持原行为返回 {bugid: 分类}。
     """
     from src.config import load_config
     from src.clients import feishu_client
@@ -401,7 +404,14 @@ def _query_latest_error_mappings(bugids: list) -> dict:
         with _ERROR_MAP_LOCK:
             cached = _ERROR_MAP_CACHE.get(key)
             if cached and now - cached["ts"] < _ERROR_MAP_TTL:
-                return cached["data"], True
+                data = cached["data"]
+                if data and isinstance(next(iter(data.values())), str):
+                    if with_meta:
+                        return {k: {"mapping": v, "analysis_problem_time": ""} for k, v in data.items()}, True
+                    return data, True
+                if with_meta:
+                    return data, True
+                return {k: v.get("mapping", "") for k, v in data.items()}, True
         conditions = [f'CurrentValue.[jira号] = "{b}"' for b in chunk]
         expr = conditions[0] if len(conditions) == 1 else "OR(" + ",".join(conditions) + ")"
         out = {}
@@ -438,12 +448,18 @@ def _query_latest_error_mappings(bugids: list) -> dict:
             else:
                 result = _ERROR_TYPE_RESULT_MAP.get(et, "")
             # ErrorType 对照分类结果优先，未命中取「错误分类」字段原值，最后兜底错误类型
-            out[jira_no] = result or error_class or error_type
+            mapping = result or error_class or error_type
+            out[jira_no] = {
+                "mapping": mapping,
+                "analysis_problem_time": _bitable_text(latest_fields.get("分析问题时间", "")).strip(),
+            }
         with _ERROR_MAP_LOCK:
             if len(_ERROR_MAP_CACHE) > 512:
                 _ERROR_MAP_CACHE.pop(next(iter(_ERROR_MAP_CACHE)))
             _ERROR_MAP_CACHE[key] = {"ts": time.time(), "data": out}
-        return out, True
+        if with_meta:
+            return out, True
+        return {k: v.get("mapping", "") for k, v in out.items()}, True
 
     # 实测 3 路并发会争抢飞书 Bitable 过滤查询，触发 ReadTimeout，反而更慢；
     # 保留 40 条/块 + 顺序查询 + 结果缓存，减少请求次数且更稳定。
@@ -499,9 +515,9 @@ async def batch_read_trigger_times(req: BugidListRequest):
     # 查询数据沉淀中每个 bugid 的最新失败记录错误映射；
     # 大数量缓存查询（Jira 全量结果）默认不查，时间修改勾选后再单独查。
     if include_error_mapping and not (cache_only and len(bugids) > 500):
-        error_map = await loop.run_in_executor(None, _query_latest_error_mappings, bugids)
+        error_meta = await loop.run_in_executor(None, _query_latest_error_mappings, bugids, True)
     else:
-        error_map = {}
+        error_meta = {}
     for bugid in bugids:
         current_time = local_times.get(bugid, "")
         if not current_time and not cache_only:
@@ -525,7 +541,13 @@ async def batch_read_trigger_times(req: BugidListRequest):
                     extracted_count += 1
             except Exception as e:
                 logger.warning("批量读取触发时间-提取失败 %s: %s", bugid, e)
-        result.append({"bugid": bugid, "current_time": current_time, "error_mapping": error_map.get(bugid, "")})
+        meta = error_meta.get(bugid) or {}
+        result.append({
+            "bugid": bugid,
+            "current_time": current_time,
+            "error_mapping": meta.get("mapping", ""),
+            "analysis_problem_time": meta.get("analysis_problem_time", ""),
+        })
     if batch_to_cloud:
         await loop.run_in_executor(
             None, _batch_save_trigger_times_to_cloud,
@@ -545,8 +567,11 @@ async def query_trigger_error_mappings(req: BugidListRequest):
     if not bugids:
         return _fail("请输入 jira 号列表")
     loop = asyncio.get_event_loop()
-    error_map = await loop.run_in_executor(None, _query_latest_error_mappings, bugids)
-    return _ok({"mappings": error_map}, f"错误映射查询完成：{len(bugids)} 个 Jira")
+    error_meta = await loop.run_in_executor(None, _query_latest_error_mappings, bugids, True)
+    mappings = {k: v.get("mapping", "") for k, v in error_meta.items()}
+    analysis_times = {k: v.get("analysis_problem_time", "") for k, v in error_meta.items()}
+    return _ok({"mappings": mappings, "analysis_problem_times": analysis_times},
+               f"错误映射查询完成：{len(bugids)} 个 Jira")
 
 
 @router.post("/api/trigger_time/update", response_model=ApiResponse)

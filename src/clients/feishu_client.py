@@ -1734,6 +1734,47 @@ def _md_to_feishu_blocks(md: str) -> list:
     return blocks
 
 
+def _transfer_owner_from_config(token: str, doc_type: str, doc_token: str) -> bool:
+    """按配置把云文档/文件所有者转给指定用户。
+
+    配置项（feishu_bitable）：
+      owner_transfer_member_id: 目标用户邮箱/open_id/userid；为空则跳过
+      owner_transfer_member_type: email/openid/userid，默认 email
+      owner_transfer_remove_old_owner: 是否移除旧所有者，默认 false
+    """
+    cfg = _get_bitable_cfg()
+    member_id = str(cfg.get("owner_transfer_member_id", "") or "").strip()
+    if not member_id or not doc_token:
+        return False
+    member_type = str(cfg.get("owner_transfer_member_type", "email") or "email").strip()
+    remove_old = bool(cfg.get("owner_transfer_remove_old_owner", False))
+    url = f"{_FEISHU_API}/drive/v1/permissions/{doc_token}/members/transfer_owner"
+    try:
+        resp = httpx.post(
+            url,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            params={
+                "type": doc_type,
+                "need_notification": "true",
+                "remove_old_owner": "true" if remove_old else "false",
+            },
+            json={"member_type": member_type, "member_id": member_id},
+            timeout=30,
+            verify=False,
+        )
+        data = resp.json() if resp.content else {}
+        if resp.status_code == 200 and data.get("code") == 0:
+            logger.info("云文档所有者转移成功: type=%s, token=%s..., member=%s",
+                        doc_type, doc_token[:12], member_id)
+            return True
+        logger.warning("云文档所有者转移失败: type=%s, token=%s..., status=%s, code=%s, msg=%s",
+                       doc_type, doc_token[:12], resp.status_code, data.get("code"), data.get("msg"))
+    except Exception as e:
+        logger.warning("云文档所有者转移异常: type=%s, token=%s..., %s",
+                       doc_type, doc_token[:12], e)
+    return False
+
+
 def create_docx_document(title: str, md_content: str, folder_token: str = "") -> dict:
     """创建飞书在线文档并将 Markdown 内容写入
 
@@ -1805,6 +1846,8 @@ def create_docx_document(title: str, md_content: str, folder_token: str = "") ->
             if rd.get("code") != 0:
                 logger.warning("添加文档块失败(批次%d): %s (code=%s)",
                                start // 50 + 1, rd.get("msg"), rd.get("code"))
+    # 内容写完后转移所有者，避免转移后应用失去写权限
+    _transfer_owner_from_config(_get_doc_token(), "docx", doc_id)
     # 3. 构建文档 URL
     cfg = _get_bitable_cfg()
     domain = cfg.get("domain", "feishu.cn")
@@ -2199,7 +2242,9 @@ def list_folder_files(folder_token: str, recursive: bool = False,
                     sub_folders.append((f_token, f_name))
             if not data.get("data", {}).get("has_more", False):
                 break
-            next_token = data.get("data", {}).get("page_token", "")
+            next_token = (data.get("data", {}).get("next_page_token")
+                          or data.get("data", {}).get("page_token")
+                          or "")
             if not next_token or next_token == page_token:
                 # page_token 缺失或未推进：视为分页结束，避免死循环
                 logger.warning("列出文件夹文件分页标记异常，终止: folder=%s", folder_token[:12])
@@ -2341,6 +2386,8 @@ def upload_file_to_drive(file_path: str, folder_token: str = "", content_type: s
             logger.error("上传文件失败: %s (code=%s)", result.get("msg"), result.get("code"))
             return {"file_token": "", "url": ""}
         file_token = result.get("data", {}).get("file_token", "")
+        # 文件上传完成后按配置转移所有者
+        _transfer_owner_from_config(token, "file", file_token)
         cfg = _get_bitable_cfg()
         domain = cfg.get("domain", "feishu.cn")
         file_url = f"https://{domain}/file/{file_token}"
