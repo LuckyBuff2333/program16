@@ -143,7 +143,7 @@ def _extract_time_common(issue: dict, attachments: list, img_headers: dict,
         _align_time_to_gmlogger, _VIDEO_SUFFIXES, _latest_gmlogger_upload_dt,
         _ts_parse_datetime, _diag_read_logcat_text, _jira_att_auth,
         _is_verification_round, _extract_time_from_archive_video,
-        _extract_raw_time_without_logs,
+        _extract_raw_time_without_logs, _main_hit_best, _MAIN_HIT_TOLERANCE,
     )
     from src.clients.jira_client import extract_logcat_time
 
@@ -294,21 +294,30 @@ def _extract_time_common(issue: dict, attachments: list, img_headers: dict,
                 tt, source = _text_tt, "文本"
     if _stopped():
         return "", "stopped"
-    # 3. 图片 OCR
+    # 3. 图片 OCR（多图候选：与 main 分卷时分相差 2 分钟内即命中，取差距最小的，命中后再用分卷日期补全）
     if not tt and img_headers:
+        _img_cands = []
         img_tt, _ = _diag_extract_time_from_images(
-            issue, img_headers, img_to, bugid, stop_event=stop_event)
+            issue, img_headers, img_to, bugid, stop_event=stop_event,
+            candidates_out=_img_cands)
         if img_tt:
+            _img_pick = img_tt
             try:
                 _ih, _it = _jira_att_auth()
-                _img_ok = _comment_time_hits_main(
-                    issue, img_tt, attachments, _ih, _it, bugid)
+                # 优先用原始候选（时分原样）参与命中，避免拿补全后的日期去比日期
+                _pick_ts, _pick_diff = _main_hit_best(
+                    issue, _img_cands or [img_tt], attachments, _ih, _it, bugid)
+                if _pick_ts:
+                    _img_pick = _pick_ts
+                    logger.info("图片时间命中压缩包 main: %s（相差 %.0f 秒，容差 %d 秒）",
+                                _pick_ts, _pick_diff or 0, _MAIN_HIT_TOLERANCE)
+                else:
+                    _img_pick = ""
+                    logger.info("图片时间 %s 未命中压缩包 main，舍弃", img_tt)
             except Exception:
-                _img_ok = True
-            if _img_ok:
-                tt, source = img_tt, "图片拼接"
-            else:
-                logger.info("图片时间 %s 未命中压缩包 main，舍弃", img_tt)
+                _img_pick = img_tt
+            if _img_pick:
+                tt, source = _img_pick, "图片拼接"
     # 4. 文件名只作校验基准，不能作为最终结果；不再做附件名兜底
     if tt:
         if not isinstance(tt, str):

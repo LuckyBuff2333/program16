@@ -4748,6 +4748,14 @@ def _diag_parse_main_time(bname: str, head: str = ""):
     return None
 
 
+def _file_not_empty(path: str) -> bool:
+    """文件存在且大小大于 0（空分卷/空日志不能作为时间命中基准）"""
+    try:
+        return os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
 def _diag_scan_entry_times(names: list) -> list:
     """扫描压缩包内 main.log 条目文件名中的时间戳（去重），返回 [(时间字符串, datetime)]
 
@@ -4775,7 +4783,8 @@ def _diag_probe_tar_main_times(archive_path: str) -> dict:
     import tarfile
     try:
         with tarfile.open(archive_path) as tf:
-            members = [m for m in tf.getmembers() if m.isfile()]
+            # 0 字节空分卷不参与命中，避免命中空日志导致后续按时间过滤为空
+            members = [m for m in tf.getmembers() if m.isfile() and m.size > 0]
             all_names = [m.name for m in members]
             main_members = []
             for m in members:
@@ -4967,6 +4976,10 @@ def _diag_rar_main_times(rar_first: str, work_dir: str) -> dict:
         return {"status": "failed", "reason": "rar 解压失败（无可用工具）", "main_entries": [], "main_times": []}
     # 递归扫描解出的文件树（支持嵌套压缩包，最深 3 层）
     main_files, all_names = _diag_find_main_in_tree(main_dir, max_depth=3)
+    # 空分卷（0 字节）不参与命中
+    _empty_names = {os.path.basename(p) for p in main_files if not _file_not_empty(p)}
+    main_files = [p for p in main_files if os.path.basename(p) not in _empty_names]
+    all_names = [n for n in all_names if n not in _empty_names]
     main_files.sort(key=lambda p: (not p.lower().endswith((".log", ".txt")), p))
     main_files = main_files[:5]
     main_times = []
@@ -5124,56 +5137,122 @@ def _check_archives_corrupted(gm_probe_result: dict, attachments: list) -> bool:
     return has_archive
 
 
-def _comment_time_hits_main(issue: dict, comment_tt: str, attachments: list,
-                            headers: dict, timeout: int, bugid: str) -> bool:
-    """时间是否能在压缩包 main 时间中命中（按分钟）
+# main 命中容差（秒）：与分卷时间相差 2 分钟内视为同一时刻
+_MAIN_HIT_TOLERANCE = 120
 
-    - 无压缩包时无法验证，返回 True
-    - 命中集合为包内 main_times + all_times
+
+def _complete_time_with_ref(ts: str, ref_dt) -> str:
+    """仅时分的时间用命中分卷的日期补全；完整时间原样返回
+
+    先命中再补全：只有命中 main 分卷后，才用命中分卷上的日期补全时分。
+    """
+    if _ts_parse_datetime(str(ts)[:19]) or ref_dt is None:
+        return str(ts)
+    _hms = _parse_ocr_hhmm(ts)
+    if not _hms:
+        return str(ts)
+    return ref_dt.replace(hour=_hms[0], minute=_hms[1], second=_hms[2],
+                          microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _match_best_candidate(cands: list, times: list) -> tuple:
+    """在候选时间与 main 分卷时间之间找差距最小且在容差内的一对
+
+    - 提取到完整时间（带日期）：按完整 datetime 比对，日期不同即不命中
+    - 提取到仅时分：只比对时分（允许跨零点），命中后再用命中分卷的日期补全
+    - 返回的 ts 始终是提取到的原候选时间，不用分卷时间替换
+    返回 (候选时间, 差值秒, 命中的分卷 datetime)；都不在容差内返回 ("", None, None)。
+    """
+    best_ts, best_diff, best_dt = "", None, None
+    for _c in cands:
+        _cdt = _ts_parse_datetime(str(_c)[:19])
+        _hms = None if _cdt else _parse_ocr_hhmm(_c)
+        if not _cdt and not _hms:
+            continue
+        for _ts, _dt in times:
+            if _dt is None:
+                continue
+            if _cdt:
+                _diff = abs((_dt - _cdt).total_seconds())
+            else:
+                _ref = _dt.replace(hour=_hms[0], minute=_hms[1], second=_hms[2], microsecond=0)
+                _diff = abs((_dt - _ref).total_seconds())
+                _diff = min(_diff, 86400 - _diff)
+            if best_diff is None or _diff < best_diff:
+                best_ts, best_diff, best_dt = str(_c), _diff, _dt
+    if best_diff is not None and best_diff <= _MAIN_HIT_TOLERANCE:
+        return best_ts, best_diff, best_dt
+    return "", None, None
+
+
+def _main_hit_best(issue: dict, candidates: list, attachments: list,
+                   headers: dict, timeout: int, bugid: str) -> tuple:
+    """在候选时间中挑出与包内 main 分卷时间差距最小的一个
+
+    返回 (命中时间字符串, 差值秒)；未命中返回 ("", None)。
+    - 容差 2 分钟，多个候选（如多张图片分别提取到 11:35/11:36）取差距最小的
+    - 无压缩包时无法验证，直接采用第一个候选
+    - 空分卷已在探测阶段剔除，不会命中空日志
     - 部分探测未命中时回退全量解压重试
     - 1970 RTC 场景在无 2020+ 参考时间时保留
     """
-    cdt = _ts_parse_datetime(str(comment_tt)[:19])
-    if not cdt:
-        return False
+    _cands = [str(c) for c in (candidates or []) if c]
+    if not _cands:
+        return "", None
     archives = [a for a in (attachments or [])
                 if (a.get("filename") or "").lower().endswith(
                     (".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst"))
                 or re.search(r"\.(zip|7z|rar)\.\d+$", (a.get("filename") or "").lower())
                 or re.search(r"\.z\d{1,3}$", (a.get("filename") or "").lower())]
     if not archives:
-        return True
+        return _cands[0], 0
     try:
         probe = _diag_gmlogger_main_times(
             attachments, headers, timeout, bugid, include_non_gmlogger=True,
             ignore_archive_limit=True)
         times = (probe.get("main_times") or []) + (probe.get("all_times") or [])
-        def _matches(times):
-            _has_date = bool(re.match(r"^\d{4}-\d{2}-\d{2}", str(comment_tt)))
-            for _, dt in times:
-                if _has_date:
-                    if (dt.year, dt.month, dt.day, dt.hour, dt.minute) == (
-                            cdt.year, cdt.month, cdt.day, cdt.hour, cdt.minute):
-                        return True
-                else:
-                    if (dt.hour, dt.minute) == (cdt.hour, cdt.minute):
-                        return True
-            return False
-        if _matches(times):
-            return True
+        _pick_ts, _pick_diff, _pick_dt = _match_best_candidate(_cands, times)
+        if _pick_ts:
+            # 先命中：时分命中后用命中分卷的日期补全
+            return _complete_time_with_ref(_pick_ts, _pick_dt), _pick_diff
         if probe.get("partial"):
-            logger.info("部分探测未命中，回退全量解压: %s", comment_tt)
+            logger.info("部分探测未命中，回退全量解压: %s", _cands[0])
             probe2 = _diag_gmlogger_main_times(
                 attachments, headers, timeout, bugid, include_non_gmlogger=True,
                 ignore_archive_limit=True, force_full=True)
             times2 = (probe2.get("main_times") or []) + (probe2.get("all_times") or [])
-            if _matches(times2):
-                return True
-        # 1970 RTC 特殊：无 2026 参考时保留评论时间
-        if cdt.year == 1970 and not any(dt.year >= 2020 for _, dt in times):
-            return True
+            _pick_ts, _pick_diff, _pick_dt = _match_best_candidate(_cands, times2)
+            if _pick_ts:
+                return _complete_time_with_ref(_pick_ts, _pick_dt), _pick_diff
+        # 1970 RTC 特殊：无 2026 参考时保留候选时间
+        for _c in _cands:
+            _cdt = _ts_parse_datetime(str(_c)[:19])
+            if _cdt and _cdt.year == 1970 and not any(dt.year >= 2020 for _, dt in times):
+                return _c, 0
     except Exception as e:
-        logger.warning("评论时间 main 校验失败: %s", e)
+        logger.warning("main 命中校验失败: %s", e)
+    return "", None
+
+
+def _comment_time_hits_main(issue: dict, comment_tt: str, attachments: list,
+                            headers: dict, timeout: int, bugid: str) -> bool:
+    """时间是否能在压缩包 main 时间中命中（容差 2 分钟，取差距最小的分卷）
+
+    - 无压缩包时无法验证，返回 True
+    - 提取到仅时分时只比对时分，提取到完整时间才完整比对（日期不同不命中）
+    - 命中集合为包内 main_times + all_times（空分卷已在探测阶段剔除）
+    - 部分探测未命中时回退全量解压重试
+    - 1970 RTC 场景在无 2020+ 参考时间时保留
+    """
+    _tt_s = str(comment_tt)[:19]
+    if not _ts_parse_datetime(_tt_s) and not _parse_ocr_hhmm(comment_tt):
+        return False
+    _hit_ts, _hit_diff = _main_hit_best(issue, [comment_tt], attachments, headers, timeout, bugid)
+    if _hit_ts:
+        if _hit_diff:
+            logger.info("main 命中: %s（最接近分卷相差 %.0f 秒，容差 %d 秒）",
+                        _hit_ts, _hit_diff, _MAIN_HIT_TOLERANCE)
+        return True
     return False
 
 
@@ -5311,13 +5390,16 @@ def _diag_gmlogger_main_times(attachments: list, headers: dict, timeout: int, bu
                     range_entries = _zip_range_list_entries(
                         _zurl, headers, file_size=_zsize, timeout=min(timeout, 30))
                     if range_entries:
+                        # 0 字节空分卷不参与命中，避免命中空日志导致后续过滤为空
+                        _nonempty = {e['filename'] for e in range_entries
+                                     if (e.get('uncompressed_size') or e.get('compressed_size') or 0) > 0}
                         all_names = [e['filename'] for e in range_entries
-                                     if not e['filename'].endswith('/')]
+                                     if not e['filename'].endswith('/') and e['filename'] in _nonempty]
                         # 筛选 3 层内文件名含 main.log 的条目
                         main_entries = []
                         for e in range_entries:
                             name = e['filename']
-                            if name.endswith('/'):
+                            if name.endswith('/') or name not in _nonempty:
                                 continue
                             bname = os.path.basename(name.replace('\\', '/'))
                             if 'main.log' in bname.lower():
@@ -5388,7 +5470,9 @@ def _diag_gmlogger_main_times(attachments: list, headers: dict, timeout: int, bu
                                      filename=_first.get("filename") or "part1.rar",
                                      use_cache=True)
                     with _rf.RarFile(_first_path) as _rar:
-                        _names = [i.filename for i in _rar.infolist()]
+                        _infos = _rar.infolist()
+                    # 0 字节空分卷不参与命中
+                    _names = [i.filename for i in _infos if (i.file_size or 0) > 0]
                     _mains = [os.path.basename(n) for n in _names
                               if "main.log" in os.path.basename(n).lower()]
                     _times = _diag_scan_entry_times(_names)
@@ -5507,6 +5591,10 @@ def _diag_gmlogger_main_times(attachments: list, headers: dict, timeout: int, bu
                 return {"status": "failed", "reason": f"gmlogger 解压失败: {_ext_info}",
                         "main_entries": [], "main_times": []}
             main_files, all_names = _diag_find_main_in_tree(ext_dir, max_depth=3)
+            # 空分卷（0 字节）不参与命中
+            _empty_names = {os.path.basename(p) for p in main_files if not _file_not_empty(p)}
+            main_files = [p for p in main_files if os.path.basename(p) not in _empty_names]
+            all_names = [n for n in all_names if n not in _empty_names]
             main_files.sort(key=lambda p: (not p.lower().endswith((".log", ".txt")), p))
             main_files = main_files[:5]
             main_times = []
@@ -8291,14 +8379,21 @@ def _diag_extract_time_from_video(issue: dict, headers: dict, timeout: int,
     return "", ""
 
 
-def _diag_extract_time_from_images(issue: dict, headers: dict, timeout: int, bugid: str = "", stop_event=None) -> tuple:
-    """图片 OCR 提取入口（统一时间约束）"""
+def _diag_extract_time_from_images(issue: dict, headers: dict, timeout: int, bugid: str = "", stop_event=None,
+                                   candidates_out: list = None) -> tuple:
+    """图片 OCR 提取入口（统一时间约束）
+
+    candidates_out：传入列表时，收集全部图片候选时间（已补全日期），
+    供上游用 main 命中校验挑选差距最小的一个。
+    """
     time_str, detail = _diag_extract_time_from_images_impl(
-        issue, headers, timeout, bugid=bugid, stop_event=stop_event)
+        issue, headers, timeout, bugid=bugid, stop_event=stop_event,
+        candidates_out=candidates_out)
     return _guard_extracted_time(issue, time_str), detail
 
 
-def _diag_extract_time_from_images_impl(issue: dict, headers: dict, timeout: int, bugid: str = "", stop_event=None) -> tuple:
+def _diag_extract_time_from_images_impl(issue: dict, headers: dict, timeout: int, bugid: str = "", stop_event=None,
+                                        candidates_out: list = None) -> tuple:
     """从图片附件 OCR 提取触发时间，返回 (time_str, detail) 或 ("", "")
 
     优先级：
@@ -8473,23 +8568,34 @@ def _diag_extract_time_from_images_impl(issue: dict, headers: dict, timeout: int
         # 获取对应的 datetime
         most_common_dt = next(dt for ts, dt in valid_times if ts == most_common_ts)
         logger.info("%s图片 OCR 频率兆底: %s (出现 %d 次)", f"{bugid} " if bugid else "", most_common_ts, count)
+        if candidates_out is not None:
+            candidates_out.extend(dict.fromkeys(ts for ts, _ in valid_times))
         return most_common_ts, f"图片 OCR 频率最高时间（{most_common_dt.strftime('%Y-%m-%d %H:%M:%S')}，出现{count}次）"
-    # 无完整时间，尝试用仅时间 + gmlogger 日期
+    # 无完整时间：保留原时分候选供 main 命中（先命中，再用命中分卷的日期补全）
     partial_times = [(ts, dt) for ts, dt, _, _ in all_times if dt is None]
     if partial_times:
-        gm_times = _diag_gmlogger_times(attachments)
-        if gm_times:
-            ref_date = gm_times[0][1]
-            ts = partial_times[0][0]
-            try:
-                _hms = _parse_ocr_hhmm(ts)
-                if not _hms:
-                    raise ValueError(f"无法解析 OCR 时间: {ts!r}")
-                hh, mm, ss = _hms
-                dt = ref_date.replace(hour=hh, minute=mm, second=ss)
-                return dt.strftime("%Y-%m-%d %H:%M:%S"), f"图片 OCR 时间（无日期，补 gmlogger 日期 {dt.strftime('%Y-%m-%d %H:%M:%S')}）"
-            except Exception:
-                pass
+        _hms_cands = []
+        for _ts, _ in partial_times:
+            _hms = _parse_ocr_hhmm(_ts)
+            if not _hms:
+                continue
+            _hhmm = f"{_hms[0]:02d}:{_hms[1]:02d}:{_hms[2]:02d}"
+            if _hhmm not in _hms_cands:
+                _hms_cands.append(_hhmm)
+        if _hms_cands:
+            if candidates_out is not None:
+                candidates_out.extend(_hms_cands)
+            logger.info("%s图片 OCR 仅时分候选: %s（待命中后用分卷日期补全）",
+                        f"{bugid} " if bugid else "", ",".join(_hms_cands))
+            # 返回值保持旧行为：用 gmlogger 文件名日期补全，供其他调用方直接使用
+            gm_times = _diag_gmlogger_times(attachments)
+            if gm_times:
+                _ref = gm_times[0][1]
+                _hms = _parse_ocr_hhmm(_hms_cands[0])
+                _full = _ref.replace(hour=_hms[0], minute=_hms[1], second=_hms[2],
+                                     microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+                return _full, f"图片 OCR 时间（无日期，补 gmlogger 日期 {_full}）"
+            return _hms_cands[0], f"图片 OCR 时间（仅时分 {_hms_cands[0]}）"
     return "", ""
 
 
