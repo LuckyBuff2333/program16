@@ -149,6 +149,13 @@ async def _on_startup():
     except Exception as e:
         _logger.warning("待执行播报调度器初始化失败（不影响主服务）: %s", e)
 
+    # 初始化所有者转移调度器（每天 09:00，多设备共享 claim）
+    try:
+        from src.services.owner_transfer_job import start_scheduler as _start_owner_transfer
+        _start_owner_transfer()
+    except Exception as e:
+        _logger.warning("所有者转移调度器初始化失败（不影响主服务）: %s", e)
+
     # 初始化数据看板刷新调度器（每天 00:05 / 12:05，跨机器去重）
     try:
         # 数据更新自动化已暂停：数据看板刷新调度器不再启动
