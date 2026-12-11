@@ -844,9 +844,9 @@ async def re_extract(req: BugidListRequest, request: Request):
                     img_tt = img_result[0] if isinstance(img_result, tuple) else img_result
                     if img_tt:
                         tt = img_tt
-                # 附件文件名最终兑底
+                # 附件文件名最终兑底（需命中包内 main 时间/文本附件内容）
                 if not tt:
-                    tt = await loop.run_in_executor(None, _jc.extract_attachment_time, issue)
+                    tt = await loop.run_in_executor(None, _jc.extract_attachment_time_verified, issue)
                 status = ((issue.get("fields") or {}).get("status") or {}).get("name", "")
                 if tt:
                     await loop.run_in_executor(None, _save_trigger_time_to_cloud, bugid, tt)

@@ -245,9 +245,9 @@ async def generate_extract_events(
             if not tt and not video_first and has_video:
                 tt = await loop.run_in_executor(None, video_extractor, issue)
                 src = "视频兑底"
-            # 附件文件名最终兑底
+            # 附件文件名最终兑底（需命中包内 main 时间/文本附件内容）
             if not tt:
-                tt = jira_client.extract_attachment_time(issue)
+                tt = await loop.run_in_executor(None, jira_client.extract_attachment_time_verified, issue)
                 if tt:
                     src = "附件名"
 

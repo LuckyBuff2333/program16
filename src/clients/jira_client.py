@@ -1297,6 +1297,21 @@ def extract_attachment_time(issue: dict) -> str:
     return _guard_jira_time(issue, _extract_attachment_time_public(issue))
 
 
+def extract_attachment_time_verified(issue: dict) -> str:
+    """附件名时间兜底（带命中校验）：必须命中包内 main 时间或文本附件内容时间。
+
+    批量提取链路专用：附件名时间来自 gmlogger 外层文件名，是抓包时刻而非
+    问题发生时刻，必须与包内权威时间对照后才允许写入。
+    """
+    att_tt = _extract_attachment_time(issue)
+    if not att_tt:
+        return ""
+    if not _attachment_name_time_verified(issue, att_tt):
+        logger.info("附件名时间 %s 未命中压缩包内 main 时间/文本附件内容，不做兑底", att_tt)
+        return ""
+    return _guard_jira_time(issue, att_tt)
+
+
 def extract_latest_comment_time(issue: dict) -> str:
     return _guard_jira_time(issue, _extract_latest_comment_time_raw(issue))
 

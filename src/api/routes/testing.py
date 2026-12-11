@@ -1086,9 +1086,9 @@ async def test_batch_ai_extract_times(request: Request):
                             if img_tt:
                                 tt = img_tt
                                 sources[key] = "图片提取"
-                        # 附件文件名最终兑底
+                        # 附件文件名最终兑底（需命中包内 main 时间/文本附件内容才写入）
                         if not tt:
-                            att_tt = _jc.extract_attachment_time(issue)
+                            att_tt = await _run_blocking(_jc.extract_attachment_time_verified, issue)
                             if att_tt:
                                 tt = att_tt
                                 sources[key] = "附件名"
@@ -1544,9 +1544,9 @@ async def test_batch_ai_sample(request: Request):
                         img_tt, _ = _diag_extract_time_from_images(issue, img_h, img_to, k)
                         if img_tt:
                             tt = img_tt
-                    # 所有方法均失败，附件文件名最终兑底
+                    # 所有方法均失败，附件文件名最终兑底（需命中包内 main 时间/文本附件内容）
                     if not tt:
-                        tt = _jc.extract_attachment_time(issue)
+                        tt = await _run_blocking(_jc.extract_attachment_time_verified, issue)
                     # 防御性处理：确保 tt 是字符串
                     if tt and not isinstance(tt, str):
                         if hasattr(tt, 'strftime'):
@@ -1624,7 +1624,7 @@ async def test_batch_ai_sample(request: Request):
                         if img_tt:
                             tt = img_tt
                     if not tt:
-                        tt = _jc.extract_attachment_time(issue)
+                        tt = await _run_blocking(_jc.extract_attachment_time_verified, issue)
                     if tt and not isinstance(tt, str):
                         if hasattr(tt, 'strftime'):
                             tt = tt.strftime("%Y-%m-%d %H:%M:%S")
@@ -2137,9 +2137,9 @@ async def test_trigger_time(request: Request):
             if img_tt:
                 trigger_time = img_tt
                 source = "image_ocr"
-        # 所有方法均失败，附件文件名最终兑底
+        # 所有方法均失败，附件文件名最终兑底（需命中包内 main 时间/文本附件内容）
         if not trigger_time:
-            trigger_time = jira_client.extract_attachment_time(issue)
+            trigger_time = await _run_blocking(jira_client.extract_attachment_time_verified, issue)
             if trigger_time:
                 source = "attachment_name"
         if not trigger_time:
@@ -3374,8 +3374,8 @@ async def test_prod_batch_run(request: Request):
                         if not isinstance(img_tt, str):
                             img_tt = img_tt.strftime("%Y-%m-%d %H:%M:%S") if hasattr(img_tt, 'strftime') else str(img_tt)
                         return bugid, _align_time_to_gmlogger(issue, img_tt, attachments)
-                    # 所有方法均失败，附件文件名作为最终兑底
-                    att_tt = _jc.extract_attachment_time(issue)
+                    # 所有方法均失败，附件文件名作为最终兑底（需命中包内 main 时间或文本附件内容）
+                    att_tt = _jc.extract_attachment_time_verified(issue)
                     if att_tt:
                         return bugid, _align_time_to_gmlogger(issue, att_tt, attachments)
                 except Exception:
@@ -4915,10 +4915,10 @@ async def regression_form_extract(request: Request):
                     if img_tt:
                         tt = img_tt
                         source = "图片拼接"
-                # 4. 附件文件名兜底
+                # 4. 附件文件名兜底（需命中包内 main 时间/文本附件内容）
                 if not tt:
                     try:
-                        att_tt = _jc.extract_attachment_time(issue)
+                        att_tt = _jc.extract_attachment_time_verified(issue)
                     except Exception:
                         att_tt = ""
                     if att_tt:
@@ -6056,9 +6056,9 @@ async def form_exec(request: Request):
                             img_tt = img_result[0] if isinstance(img_result, tuple) else img_result
                             if img_tt:
                                 tt = img_tt
-                        # 附件文件名最终兑底
+                        # 附件文件名最终兑底（需命中包内 main 时间/文本附件内容）
                         if not tt:
-                            tt = await loop.run_in_executor(None, _jc.extract_attachment_time, issue)
+                            tt = await loop.run_in_executor(None, _jc.extract_attachment_time_verified, issue)
                         if tt and not isinstance(tt, str):
                             tt = tt.strftime("%Y-%m-%d %H:%M:%S") if hasattr(tt, 'strftime') else str(tt)
                         if tt:
