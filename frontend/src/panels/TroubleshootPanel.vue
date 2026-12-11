@@ -1442,7 +1442,11 @@ export default {
       } catch (e) { ElMessage.error('批次数据查询失败: ' + ((e && e.message) || e)); } finally { this.batchHistory.jiraLoading = false; }
     },
     getFilteredBatchHistory() {
-      let rows = this.batchHistory.jiraRows || [];
+      // 未命中数据沉淀的记录不进入明细表；总数仍以 jiraRows 为准
+      let rows = (this.batchHistory.jiraRows || []).filter((r: any) => {
+        if (Object.prototype.hasOwnProperty.call(r, '数据沉淀命中')) return r['数据沉淀命中'] === '命中';
+        return !!String(r['分析开始时间'] || '').trim();
+      });
       const rf = this.batchHistory.resultFilter, sf = this.batchHistory.sourceFilter;
       const kw = (this.batchHistory.keyword || '').trim().toLowerCase(), me = this.batchHistory.manualEmpty;
       if (rf) rows = rows.filter((r: any) => (r['分析结果'] || '').trim() === rf);
