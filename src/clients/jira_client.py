@@ -1052,7 +1052,8 @@ def _extract_trigger_time_from_issue_impl(issue: dict, return_source: bool = Fal
                         body = c.get("body") or ""
                         if isinstance(body, dict):
                             body = _extract_adf_text(body)
-                        if not body.strip():
+                        body = _strip_invalid_comment_lines(body)
+                        if not body.strip() or _is_dirty_comment(body):
                             continue
                         comment_year = c.get("created", "")[:4] if c.get("created") else ""
                         comment_times = _extract_times_from_text(body, comment_year)
@@ -1079,6 +1080,8 @@ def _extract_trigger_time_from_issue_impl(issue: dict, return_source: bool = Fal
         body = c.get("body") or ""
         if isinstance(body, dict):
             body = _extract_adf_text(body)
+        # 同步工具写入时间（Date 行）与构建信息块是无效信息，先剔除
+        body = _strip_invalid_comment_lines(body)
         if not body.strip():
             continue
         # 跳过 AI 分析系统自动发布的评论（避免提取到旧分析时间戳）
@@ -1298,13 +1301,41 @@ def extract_latest_comment_time(issue: dict) -> str:
     return _guard_jira_time(issue, _extract_latest_comment_time_raw(issue))
 
 
+# 构建信息块的关键特征：命中即整条评论无效（以 BUILD_TIMESTAMP 为主要标志）
+_BUILD_INFO_MARKERS = (
+    "BUILD_TIMESTAMP", "BUILD_ID=", "MANIFESTS_REVISION=", "MANIFEST_REVISION=",
+    "MANIFEST_FILE=", "PATAC_BUILD_NUMBER=", "BUILD_MODE=", "TARGET_PRODUCT=",
+    "BUILD_TAG=", "SECURE_BOOT=", "Bosch.Baseline=", "VIP_VERSION=",
+)
+# 同步工具标记：BOSCH_SYNC_TOOL 评论头部的写入时间不是问题发生时间
+_SYNC_TOOL_MARKER = "BOSCH_SYNC_TOOL"
+
+
 def _is_dirty_comment(body: str) -> bool:
-    """BOSCH_SYNC_TOOL / 构建信息类评论是脏数据，不参与时间提取。"""
+    """构建信息类评论是脏数据，整条不参与时间提取。
+
+    判定依据是评论内容里的构建字段（BUILD_TIMESTAMP 等），而非评论是否由
+    同步工具发布——同步工具评论里往往带有真实的人工描述与日志行。
+    """
     b = body or ""
-    return any(k in b for k in (
-        "BOSCH_SYNC_TOOL", "BUILD_TIMESTAMP=", "BUILD_ID=",
-        "MANIFEST_REVISION=", "PATAC_BUILD_NUMBER=", "MANIFEST_FILE=",
-    ))
+    return any(k in b for k in _BUILD_INFO_MARKERS)
+
+
+def _strip_invalid_comment_lines(body: str) -> str:
+    """剔除评论中的无效行，保留评论正文。
+
+    BOSCH_SYNC_TOOL 头部的 "Date: xxx +08:00" 是同步时刻而非问题发生时刻，
+    必须屏蔽；但同一条评论里的人工描述与日志行（logcat 证据）仍然有效。
+    """
+    b = body or ""
+    if not b.strip() or _SYNC_TOOL_MARKER not in b:
+        return b
+    keep = []
+    for ln in b.split("\n"):
+        if re.match(r"^\s*Date\s*:", ln, re.I):
+            continue
+        keep.append(ln)
+    return "\n".join(keep)
 
 
 def _extract_latest_comment_time_raw(issue: dict) -> str:
@@ -1321,6 +1352,7 @@ def _extract_latest_comment_time_raw(issue: dict) -> str:
         body = c.get("body") or ""
         if isinstance(body, dict):
             body = _extract_adf_text(body)
+        body = _strip_invalid_comment_lines(body)
         if not body.strip() or _is_ai_analysis_comment(body) or _is_dirty_comment(body):
             continue
         # 只看“最新一条带日志行”的人工评论；普通讨论评论不参与取时间
@@ -1382,7 +1414,12 @@ def extract_trigger_time_from_comments(comments: list) -> str:
     """
     all_times = []
     for body in comments:
-        for match in _TIMESTAMP_FULL_RE.finditer(str(body)):
+        text = str(body)
+        # 构建信息块整条无效；同步工具写入时间只屏蔽 Date 行
+        if _is_dirty_comment(text):
+            continue
+        text = _strip_invalid_comment_lines(text)
+        for match in _TIMESTAMP_FULL_RE.finditer(text):
             try:
                 ts = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
                 all_times.append((match.group(1), ts))

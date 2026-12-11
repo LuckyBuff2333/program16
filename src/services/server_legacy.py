@@ -6634,7 +6634,8 @@ _VERIFY_KEYWORDS = re.compile(r"pass|关闭|通过|成功|复现", re.IGNORECASE
 
 def _is_verification_round(issue: dict) -> bool:
     """最新 5 条人工评论中任一条含 pass/关闭/通过/成功/复现 → 验证轮次"""
-    from src.clients.jira_client import _is_ai_analysis_comment, _is_dirty_comment, _extract_adf_text
+    from src.clients.jira_client import (_is_ai_analysis_comment, _is_dirty_comment,
+                                         _extract_adf_text, _SYNC_TOOL_MARKER)
     comments = ((issue.get("fields") or {}).get("comment") or {}).get("comments") or []
     if not comments:
         return False
@@ -6644,8 +6645,10 @@ def _is_verification_round(issue: dict) -> bool:
         body = c.get("body") or ""
         if isinstance(body, dict):
             body = _extract_adf_text(body)
-        if not body.strip() or _is_ai_analysis_comment(body) or _is_dirty_comment(body):
-            continue  # 跳过 AI 分析评论、构建脏数据和空评论
+        # 跳过 AI 分析评论、构建脏数据、同步工具自动评论和空评论
+        if (not body.strip() or _is_ai_analysis_comment(body) or _is_dirty_comment(body)
+                or _SYNC_TOOL_MARKER in body):
+            continue
         human_count += 1
         if _VERIFY_KEYWORDS.search(body):
             return True
