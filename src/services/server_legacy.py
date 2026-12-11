@@ -4615,23 +4615,7 @@ def _align_time_to_gmlogger_impl(issue: dict, tt: str, attachments: list) -> str
                     return _ct
         except Exception:
             pass
-        # 没有缓存：用视频文件名时间兜底，并用创建日期补全
-        _vids = []
-        for _a in (attachments or []):
-            _fn = str(_a.get("filename", "") or "")
-            if _fn.lower().endswith((".mp4", ".mov", ".avi", ".mkv")):
-                _vt = _parse_video_filename_time(_fn)
-                if _vt:
-                    _vids.append(_vt)
-        if _vids:
-            _base = tt or _vids[0]
-            if not _ts_parse_datetime(str(_base)):
-                _created = _ts_parse_datetime(str((issue.get("fields") or {}).get("created") or "")[:19])
-                _m = __import__("re").match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", str(_base).strip())
-                if _created and _m:
-                    return _created.replace(hour=int(_m.group(1)), minute=int(_m.group(2)),
-                                            second=int(_m.group(3) or 0), microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
-            return _base
+        # 不再用视频文件名时间兜底：文件名里的时间是录制/导出时间，不代表问题发生时间
         return tt
     gm_sorted = sorted(gm, key=lambda x: x[1])
     latest = gm_sorted[-1][1]
@@ -8415,17 +8399,6 @@ def _diag_extract_time_from_images_impl(issue: dict, headers: dict, timeout: int
         return "", ""
     # 按创建时间倒序取最新 5 张
     images = sorted(images, key=lambda a: a.get("created", "") or "", reverse=True)[:5]
-    # 图片本身没有时间时，允许用图片文件名时间（如 image-2026-10-28-14-44-15-036.png）
-    _image_fn_times = []
-    for _a in images:
-        _m = re.search(r"(\d{4})-(\d{2})-(\d{2})[-_](\d{2})-(\d{2})-(\d{2})",
-                       _a.get("filename", "") or "")
-        if _m:
-            try:
-                _image_fn_times.append(datetime(int(_m.group(1)), int(_m.group(2)), int(_m.group(3)),
-                                                int(_m.group(4)), int(_m.group(5)), int(_m.group(6))))
-            except ValueError:
-                pass
     logger.info("%s图片 OCR: 开始处理 %d 张图片", f"{bugid} " if bugid else "", len(images))
     # 收集所有提取的时间
     all_times = []       # [(time_str, datetime, is_marked, image_name)]
@@ -8528,18 +8501,7 @@ def _diag_extract_time_from_images_impl(issue: dict, headers: dict, timeout: int
             except Exception as e:
                 logger.warning("%s图片 OCR 处理 %s 异常: %s", f"{bugid} " if bugid else "", fname, e)
                 continue
-    # 图片 OCR 没拿到时间，或 OCR 时间与图片文件名时间相差过大：
-    # 图片文件名为准（图片本身无时钟时，这是唯一可靠时间）
-    if _image_fn_times:
-        _ocr_near_fn = any(
-            dt and any(abs((dt - fdt).total_seconds()) <= 300 for fdt in _image_fn_times)
-            for _, dt, _, _ in all_times
-        )
-        if not all_times or not _ocr_near_fn:
-            _latest_fn = max(_image_fn_times)
-            logger.info("%s图片 OCR 未命中/偏离文件名，改用图片文件名时间 %s",
-                        f"{bugid} " if bugid else "", _latest_fn.strftime("%Y-%m-%d %H:%M:%S"))
-            return _latest_fn.strftime("%Y-%m-%d %H:%M:%S"), "图片文件名时间"
+    # 不再用图片文件名时间兜底：文件名里的时间是截图/导出时间，不代表问题发生时间
     if not all_times:
         return "", ""
     # 优先级选择
