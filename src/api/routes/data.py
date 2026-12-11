@@ -246,6 +246,14 @@ def data_history_jira(
             continue
         batch_rows = _parse_markdown_batch_table(md)
         exec_time = batch_exec_times[i] if i < len(batch_exec_times) else ""
+        # 同一文档内执行时间通常相同：优先取文档内第一行真实执行时间，作为整批兜底锚点
+        doc_exec_time = ""
+        for _r in batch_rows:
+            _t = (_r.get("执行时间") or "").strip()
+            if _t:
+                doc_exec_time = _t
+                break
+        doc_exec_time = doc_exec_time or exec_time
         for r in batch_rows:
             jira_no = (r.get("jira号") or "").strip()
             if jira_no and jira_no not in jira_seen:
@@ -255,13 +263,15 @@ def data_history_jira(
                     "执行结果": (r.get("执行结果") or "").strip(),
                     "执行时间": (r.get("执行时间") or "").strip(),
                     "备注": (r.get("备注") or "").strip(),
-                    "_exec_time": exec_time,
+                    "_exec_time": doc_exec_time,
                 })
     if not jira_list:
         return _ok({"rows": [], "count": 0}, "该批次无有效 Jira 记录")
     jira_set = set(item["jira号"] for item in jira_list)
-    # 取所有批次中最早的时间作为兜底过滤（多批次时放宽过滤条件）
-    earliest_time = min((t for t in batch_exec_times if t), default="")
+    # 以批次文档每行的“执行时间”为准；文档创建时间不再作为匹配锚点
+    row_exec_times = [item.get("执行时间", "") for item in jira_list if item.get("执行时间")]
+    query_times = row_exec_times or [t for t in batch_exec_times if t]
+    earliest_time = min(query_times, default="")
     cfg = load_config().get("feishu_bitable", {})
     app_token = cfg.get("app_token", "")
     table_id = cfg.get("table_id", "")
@@ -273,7 +283,7 @@ def data_history_jira(
         try:
             # 与任务总览共用缓存；有批次执行时间时只拉取涉及日期，避免全表分页
             from src.api.routes.report import _get_main_table_records, _get_main_table_records_for_range
-            valid_times = [t for t in batch_exec_times if t]
+            valid_times = [t for t in query_times if t]
             if valid_times:
                 start_date = min(valid_times)[:10]
                 latest_date = max(valid_times)[:10]
@@ -300,9 +310,23 @@ def data_history_jira(
     for item in jira_list:
         jira_no = item["jira号"]
         bt_records = bitable_records_map.get(jira_no, [])
+        bf = None
         if bt_records:
-            bt_records.sort(key=lambda x: x.get("分析开始时间", ""), reverse=True)
-            bf = bt_records[0]
+            # 以该 Jira 在批次文档里的执行时间为锚点，取执行时间之后第一条命中记录；
+            # 不再使用文档创建时间，也不取批次执行前的旧记录兜底。
+            target_time = (item.get("执行时间") or item.get("_exec_time") or "").strip()
+            if target_time:
+                candidates = [
+                    r for r in bt_records
+                    if (r.get("分析开始时间") or "").strip()
+                    and (r.get("分析开始时间") or "").strip() >= target_time
+                ]
+                candidates.sort(key=lambda x: x.get("分析开始时间", ""))
+                bf = candidates[0] if candidates else None
+            else:
+                bt_records.sort(key=lambda x: x.get("分析开始时间", ""), reverse=True)
+                bf = bt_records[0]
+        if bf:
             rows.append({
                 "jira号": jira_no, "执行结果": item["执行结果"],
                 "执行时间": item["执行时间"],
