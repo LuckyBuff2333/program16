@@ -399,7 +399,7 @@
               <el-input v-model="batchHistory.keyword" size="small" placeholder="搜索 Jira 号" clearable style="width:160px"></el-input>
               <el-checkbox v-model="batchHistory.manualEmpty" size="small">人工审核为空</el-checkbox>
               <el-checkbox v-model="batchHistory.filterSameSourceSuccess" size="small">过滤同来源已成功</el-checkbox>
-              <el-tag type="info" size="small">{{ getFilteredBatchHistory().length }} / {{ batchHistory.jiraRows.length }} 条</el-tag>
+              <el-tag type="info" size="small">显示 {{ getFilteredBatchHistory().length }} / 共 {{ batchHistory.jiraRows.length }} 条</el-tag>
             </div>
             <el-alert v-if="batchHistory.filterSameSourceSuccess" :closable="false" type="success" show-icon
               :title="`同来源已成功过滤 ${batchHistory.filteredSuccessCount} 个`" style="margin-bottom:8px" />
@@ -408,6 +408,13 @@
               <el-table-column prop="jira号" label="jira号" width="120" sortable show-overflow-tooltip></el-table-column>
               <el-table-column prop="分析结果" label="分析结果" width="90" sortable>
                 <template #default="{row}"><el-tag v-if="row['分析结果']" :type="row['分析结果']==='成功'?'success':'danger'" size="small">{{ row['分析结果'] }}</el-tag><span v-else>-</span></template>
+              </el-table-column>
+              <el-table-column prop="数据沉淀命中" label="数据沉淀" width="90" sortable>
+                <template #default="{row}">
+                  <el-tag v-if="row['数据沉淀命中']==='命中'" type="success" size="small">命中</el-tag>
+                  <el-tag v-else-if="row['数据沉淀命中']==='未命中'" type="warning" size="small">未命中</el-tag>
+                  <span v-else style="color:#c0c4cc">-</span>
+                </template>
               </el-table-column>
               <el-table-column prop="执行结果" label="批量结果" width="90">
                 <template #default="{row}"><el-tag v-if="row['执行结果']" :type="row['执行结果']==='成功'?'success':'danger'" size="small" effect="plain">{{ row['执行结果'] }}</el-tag><span v-else>-</span></template>
@@ -432,10 +439,12 @@
             <el-card v-if="batchHistory.assessResult" shadow="never" style="margin-top:10px;padding:6px 0">
               <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
                 <el-tag type="info">批量执行: {{ batchHistory.assessResult.total }} 个</el-tag>
-                <el-tag type="success">成功: {{ batchHistory.jiraRows.filter(r=>r['分析结果']==='成功').length }}</el-tag>
-                <el-tag type="danger">失败: {{ batchHistory.jiraRows.filter(r=>r['分析结果']==='失败').length }}</el-tag>
-                <el-tag :type="(()=>{const s=batchHistory.jiraRows.filter(r=>r['分析结果']==='成功').length,f=batchHistory.jiraRows.filter(r=>r['分析结果']==='失败').length,d=s+f||1;return s/d>=0.8?'success':'warning'})()">
-                  成功率: {{ (()=>{const s=batchHistory.jiraRows.filter(r=>r['分析结果']==='成功').length,f=batchHistory.jiraRows.filter(r=>r['分析结果']==='失败').length,d=s+f||1;return Math.round(s/d*100)})() }}%
+                <el-tag type="success">已匹配: {{ batchMatchedCount }}</el-tag>
+                <el-tag type="warning">未匹配: {{ batchUnmatchedCount }}</el-tag>
+                <el-tag type="success">成功: {{ batchSuccessCount }}</el-tag>
+                <el-tag type="danger">失败: {{ batchFailCount }}</el-tag>
+                <el-tag :type="batchSuccessRate >= 80 ? 'success' : 'warning'">
+                  成功率（已匹配）: {{ batchSuccessRate }}%
                 </el-tag>
               </div>
             </el-card>
@@ -537,6 +546,24 @@ export default {
         resultFilter: '', keyword: '', manualEmpty: false, sourceFilter: '',
       },
     };
+  },
+  computed: {
+    batchSuccessCount() {
+      return (this.batchHistory.jiraRows || []).filter((r: any) => r['分析结果'] === '成功').length;
+    },
+    batchFailCount() {
+      return (this.batchHistory.jiraRows || []).filter((r: any) => r['分析结果'] === '失败').length;
+    },
+    batchMatchedCount() {
+      return (this.batchHistory.jiraRows || []).filter((r: any) => String(r['分析开始时间'] || '').trim()).length;
+    },
+    batchUnmatchedCount() {
+      return (this.batchHistory.jiraRows || []).length - this.batchMatchedCount;
+    },
+    batchSuccessRate() {
+      const denom = this.batchSuccessCount + this.batchFailCount;
+      return denom ? Math.round(this.batchSuccessCount / denom * 100) : 0;
+    },
   },
   methods: {
     diagTimeStats() {

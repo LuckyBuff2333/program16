@@ -330,7 +330,8 @@ def data_history_jira(
             rows.append({
                 "jira号": jira_no, "执行结果": item["执行结果"],
                 "执行时间": item["执行时间"],
-                "分析结果": bf.get("分析结果", ""), "错误信息": bf.get("错误信息", "") or item.get("备注", ""),
+                "数据沉淀命中": "命中",
+                "分析结果": bf.get("分析结果", ""), "错误信息": bf.get("错误信息", ""),
                 "飞书报告链接": bf.get("飞书报告链接", ""),
                 "分析问题时间": bf.get("分析问题时间", ""),
                 "分析开始时间": bf.get("分析开始时间", ""),
@@ -344,10 +345,11 @@ def data_history_jira(
             rows.append({
                 "jira号": jira_no, "执行结果": item["执行结果"],
                 "执行时间": item["执行时间"],
-                "分析结果": "", "错误信息": item.get("备注", ""), "飞书报告链接": "", "分析问题时间": "", "分析开始时间": "",
+                "数据沉淀命中": "未命中",
+                "分析结果": "", "错误信息": "", "飞书报告链接": "", "分析问题时间": "", "分析开始时间": "",
                 "触发来源": "", "rootcause": "", "AI评论总结": "", "结果置信度": "",
             })
-    matched = len(jira_set & set(bitable_records_map.keys()))
+    matched = sum(1 for row in rows if row.get("分析开始时间"))
     matched_rows = []
     filtered_success_count = 0
     if exclude_same_source_success:
@@ -359,7 +361,8 @@ def data_history_jira(
                 kept.append(row)
         rows = kept
         filtered_success_count = len(matched_rows)
-    msg = f"云端批次: {len(jira_list)} 个 Jira，多维表格命中 {matched} 个，展开 {len(rows)} 行"
+        matched = sum(1 for row in rows if row.get("分析开始时间"))
+    msg = f"云端批次: {len(jira_list)} 个 Jira，数据表已匹配 {matched} 个，未匹配 {len(rows) - matched} 个，展开 {len(rows)} 行"
     if exclude_same_source_success:
         msg += f"，同来源已成功过滤 {filtered_success_count} 条"
     return _ok({"rows": rows, "count": len(rows), "matched": matched,
