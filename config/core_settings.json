@@ -11,17 +11,19 @@
     "custom_header": "X-Test-Header"
   },
   "adp": {
-    "app_key": "BJnyRexwNaDjekQujSyltQCYxOTIhoTazlvQaUKQjptgCOsnjHlNcFhzikGUTNWmRgWEfYnzoerXjgBGuhEjhwSxeruWkDkIAePmjECQxHEZvqtcTgLwJoISQwkVXzUs",
-    "app_id": "2120334459637990016",
+    "app_key": "",
+    "app_id": "2132302754952427009",
+    "call_channel": "sse",
+    "mcp_read_timeout": 1800,
     "space_id": "default_space",
-    "mcp_api_key": "11IgBMeaQ15GQGUn6R9x92pghT38yMFANLy4vC75kaFUDJoxwWmyJpPDDMSQS1dI8",
+    "mcp_api_key": "",
     "mcp_url": "https://adp.cloud.tencent.com/plugin/mcp/921ad3a1-0def-4b8a-aaa6-4e5be898f511/mcp",
     "url": "https://wss.lke.cloud.tencent.com/adp/v2/chat",
     "sandbox_base": "https://sandbox.adp.cloud.tencent.com/files?path=",
     "attach_api": "https://dpportal.apps.saic-gm.com/api/logAnalysis/attachments",
     "attach_api_key": "",
     "timeout": 3600,
-    "bitable_app_token": "K7wibpzjIaqm9DsXKfKcMDxjnQb",
+    "bitable_app_token": "",
     "bitable_table_id": "tblbZDBbuidowRhX",
     "bitable_table_name": "回归测试-第一批次",
     "bitable_view_id": "",
@@ -72,14 +74,14 @@
   },
   "feishu_bitable": {
     "app_id": "cli_aa02aaae1538dcba",
-    "app_token": "HOARbsrB0aSViFs5AjNchSQ0nAf",
-    "batch_folder_token": "RUaqfJVJLlZ3hkdKSEuclX7Ynje",
+    "app_token": "",
+    "batch_folder_token": "",
     "bugid_field": "jira号",
     "domain": "saic-gm.feishu.cn",
     "poll_interval": 30,
     "report_field": "AI分析结果(飞书链接)",
     "table_id": "tblM5keGYh2y0aSX",
-    "trigger_time_app_token": "Nj7Cb8vt3ayGXSsXjS9c3aFPnfd",
+    "trigger_time_app_token": "",
     "trigger_time_table_ids": [
       "tblhNJmpgJ2wFHsr",
       "tblpsjgFvDnWP8Af",
@@ -99,7 +101,7 @@
       "tbliPlJDgTdP2GFT"
     ],
     "view_id": "vewxmuI3le",
-    "wiki_token": "VSWFwwkLTiZC6QkeZY4csbwUnjd"
+    "wiki_token": ""
   },
   "feishu_bot": {
     "app_id": "",

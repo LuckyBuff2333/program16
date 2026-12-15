@@ -7,7 +7,7 @@ flowchart TD
     A[Jira 号] --> B[查附件]
     B -->|无| X1[跳过]
     B -->|有| C[拼消息]
-    C --> D[SSE 分析]
+    C --> D[ADP 分析<br/>按通道分派]
     D --> E{有报告?}
     E -->|否| F[续接 2 轮]
     F -->|有| G
@@ -52,9 +52,74 @@ flowchart LR
 | `POST /api/test/adp_lookup/stop` | 停止 |
 | `GET /api/test/adp_report` | 看完整报告 |
 
-## ADP 平台原生接口（v2）
+## ADP 调用通道（MCP 新方案 / SSE 旧方案）
+
+ADP 调用统一走 `_call_adp()` 分派，由配置 `adp.call_channel` 决定实际链路：
+
+| 通道 | 取值 | 鉴权 | 状态 |
+|---|---|---|---|
+| SSE 流式 | `sse`（**当前默认**） | 应用密钥 `AppKey`（放 body 内） | 生效中 |
+| MCP 网关 | `mcp` | API Key（`Authorization: Bearer`）+ `app_id` | 完整保留，切回即可用 |
+
+切换方式：改 `config/config.yaml` 的 `adp.call_channel`，**改完必须重启服务**（`load_config()` 有进程级缓存 `_CONFIG`）。
+
+### 两套通道的定位
+
+当前默认走 SSE 旧方案（`AppKey` + `/adp/v2/chat` 流式），MCP 网关方案作为备用保留。
+
+> 历史背景：曾一度切到 MCP 通道，原因是新应用 `app_id=2132302754952427009` 的 `AppKey` 一直报 `4505004 应用密钥无效`。事后定位到真实原因是 **配置里的 AppKey 末位字符转录错了**（配置写 `…ABUrtA`，控制台实际是 `…ABUrtB`，仅差 1 个字符）。修正后 SSE 通道实测可用，MCP 通道因此回到备用状态。
+
+排查踩坑结论（避免重复走弯路）：
+
+- AppKey 是 **128 字符长串**，从控制台「应用调用 → 复制」取出后，人工转录极易在末位写错；平台鉴权第一步就判无效并直接终止请求，**后续 body 字段根本不会被读取**，所以加 `AppId` / `ApiKey` / `SpaceId` 等任何参数组合都无效。
+- AppKey 与 `ConversationId` **无需配套**：随机生成的会话 ID 与应用真实会话 ID 配同一把 AppKey 均能通过鉴权。
+- AppKey 与 API Key **互不通用**：AppKey 只能放 SSE 的 `body.AppKey`，API Key 只能做 MCP 的 `Authorization: Bearer`，互换分别得 `4505004` 和 HTTP 401 `invalid api-key`。
+- 官方工具 `describe_app_id_by_app_key` 可反查 AppKey 归属的 `app_id`，是判断密钥真伪的可靠手段。
+
+### MCP 通道接口
+
+| 项 | 值 |
+|---|---|
+| 端点 | `https://adp.cloud.tencent.com/plugin/mcp/921ad3a1-0def-4b8a-aaa6-4e5be898f511/mcp` |
+| 协议 | JSON-RPC 2.0 over HTTP（响应为 `application/json` 或 `text/event-stream`） |
+| 认证 | `Authorization: Bearer {adp.mcp_api_key}` |
+| 握手 | 先 `initialize` 拿 `Mcp-Session-Id` 回写请求头，再发 `notifications/initialized` |
+| 工具 | `experience_chat`（已在 `tools/skills/log-review-pan-scan/mcp.json` 的 tools 白名单登记） |
+| 单次读超时 | 1800s（`adp.mcp_read_timeout`） |
+
+调用参数：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `app_id` | string | ✅ | `adp.app_id` |
+| `query` | string | ✅ | 拼好的分析 prompt |
+| `visitor_id` | string | ❌ | 默认 `jira_analysis_user` |
+| `incremental` | bool | ❌ | 固定 `true` |
+| `conversation_id` | string | ❌ | 续接时复用上一轮的会话 ID |
+
+返回体（`result.content[0].text`）是一段 JSON：
+
+```json
+{"request_id":"45118939-...","conversation_id":"03154f16-...","content":"智能体回复正文"}
+```
+
+### MCP 通道与 SSE 通道的行为差异
+
+| 维度 | SSE 通道 | MCP 通道 |
+|---|---|---|
+| 返回粒度 | 流式增量（`text.delta`） | 整轮跑完后一次性返回 |
+| 中途进度 | 实时推送 | 无（仅 30s 心跳保活） |
+| 续接方式 | 同 `ConversationId` | 同 `conversation_id` |
+| 报告链接 | `content.added` 事件 | 正文里的 `agent.adp-cos.com` 链接（正则提取） |
+| closeout 数据 | `text.replace` 事件 | 只能从正文正则兜底提取 |
+
+> 因返回粒度不同，MCP 通道的前端进度展示与 SSE 通道不完全一致，但下游的字段提取、报告下载、飞书写回链路完全复用。
+
+## ADP 平台原生接口（v2，SSE 旧方案）
 
 调用的是腾讯混元大模型知识引擎（LKE）的 ADP 平台接口，**不是本项目封装的接口**。
+
+> 本节描述的是 `adp.call_channel=sse` 的链路，**也是当前默认链路**。
 
 ### 协议与端点
 
@@ -65,10 +130,10 @@ flowchart LR
 | 端点 | `https://wss.lke.cloud.tencent.com/adp/v2/chat` |
 | 链接类型 | **长链接**（SSE 流式响应，单次分析 5~45 分钟不等） |
 | Content-Type | `application/json` |
-| 认证方式 | **Body 内携带 `AppKey`**（不是 Header Bearer Token） |
+| 认证方式 | **Body 内携带 `AppKey`**（不是 Header Bearer Token）；取值 `config/config.yaml` 的 `adp.app_key` |
 | 总超时 | 3600s（`adp.timeout` 配置） |
 | 连接超时 | 30s |
-| 单段读超时 | 60s（任意相邻两个 SSE 事件之间不得超过 60s，否则 `httpx.ReadTimeout`） |
+| 单段读超时 | 180s（`adp.sse_read_timeout` 可覆盖；任意相邻两个 SSE 事件间隔不得超过该值，否则 `httpx.ReadTimeout`） |
 
 > 注意：域名是 `wss.lke.cloud.tencent.com`，但协议是 **HTTPS**，不是 WebSocket（命名带 `wss` 只是历史原因）。
 
@@ -78,7 +143,7 @@ flowchart LR
 |---|---|---|---|
 | `RequestId` | string | ✅ | 32 位小写 hex（`uuid4().hex[:32]`），本次请求唯一 ID |
 | `ConversationId` | string | ✅ | 32 位小写 hex（`uuid4().hex[:32]`），会话 ID（Agent 沙箱绑定） |
-| **`AppKey`** | string | ✅ | **从 `config.yaml` 的 `adp.app_key` 读取**（平台分发的密钥） |
+| **`AppKey`** | string | ✅ | **从 `config.yaml` 的 `adp.app_key` 读取**（平台分发的密钥，128 字符；末位字符须与控制台复制值完全一致） |
 | `VisitorId` | string | ❌ | 用户标识，默认 `jira_analysis_user` |
 | `Contents` | array | ✅ | 消息列表，固定传 1 条：`[{"Type": "text", "Text": "<拼好的 prompt>"}]` |
 | `Incremental` | bool | ❌ | 固定 `true`（增量推送文本片段） |
@@ -94,7 +159,7 @@ Content-Type: application/json
 {
   "RequestId": "9f3e2a1b7c4d8e6f9a0b1c2d3e4f5a6b",
   "ConversationId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d",
-  "AppKey": "skOjTaUWsqWhWYamAtTTaQpRXiqgGirNGEoJmwRlEptJQTDduXplKpFHcTwapQYOVxhbXKmTxuzKjtWuYSJCyPYLptOCLkGuvhQBwkXYXOHjvZtPPLiTdPuffyzorKKQ",
+  "AppKey": "<128 字符应用密钥，取自 config.yaml 的 adp.app_key>",
   "VisitorId": "jira_analysis_user",
   "Contents": [
     {"Type": "text", "Text": "JIRA号 VCU-554052，描述: 音效模式 STR 后未能记忆..."}
@@ -139,7 +204,7 @@ Content-Type: application/json
 
 | 端点 | 协议 | 用途 | 认证 |
 |---|---|---|---|
-| `https://dpportal.apps.saic-gm.com/api/logAnalysis/attachments` | HTTPS GET | 查 Jira 附件列表 | Header `Authorization: Bearer {attach_api_key}` |
+| `https://dpportal.apps.saic-gm.com/api/logAnalysis/attachments` | HTTPS POST | 查 Jira 附件列表（Body：`{"jiraKey": "<Jira号>"}`） | Header `X-API-Key: {attach_api_key}` |
 | `https://sandbox.adp.cloud.tencent.com/files?path=...` | HTTPS GET | 沙箱内文件访问 | 需 directory token（本项目不用） |
 
 ## 接口入参说明（本项目封装的 HTTP 接口）
@@ -286,6 +351,20 @@ reports/adp/{KEY}/*.html      HTML 原件
 - SSE 超时 3600s、心跳 30s、无报告且流超 5 分钟续接 2 轮（各 5 分钟）。
 - 460502 输出内容安全拦截：自动在同会话发脱敏继续指令，累计最多 2 次。
 
+## 所属仓库写入规则
+
+- `所属仓库` 取自 ADP HTML 报告里「现象级归因」章节的同名字段，提取函数 `_extract_repo_from_html`。
+- 报告里有两种写法，都能匹配：`<strong>所属仓库：</strong>值<br>` 与 `<strong>所属仓库（需复核）：</strong>值<br>`（括号内容一并保留）。
+- 值按报告原文写入，不做清洗。实际会出现 4 种形态：
+  - 纯仓库名：`PATACSettings`、`PATACGallery`、`SDV_CoreService` 等；
+  - 多仓库（斜杠分隔）：`PATACSettings / SGMOnlineMusicService（多候选，不能收敛）`；
+  - 仓库名 + 说明：`lyra-assistant（方向弱证据(upstream)）`；
+  - 未映射说明：`未映射（WindowManager 不在仓库 映射表，已进知识补充单）` —— 这类不是仓库名，是智能体的映射失败提示。
+- 只有拿到 HTML 报告的记录才会有该字段；无报告的分析失败/无法分析记录留空。
+- 写入前会检查目标表是否存在 `所属仓库` 列：不存在则跳过该字段（记日志），避免整批 `FieldNameNotFound` 失败。
+  - 已加该列的表：`setting模块的问题 1214`（tblfiYbNRN3wE6WP）→ 正常写入；
+  - 未加该列的表：`回归测试-剩余待执行`（tblN4N8Av0tNY5aL，config 里的 ADP 主结果表）→ 自动跳过。
+
 ## sessionid 回填
 
 - 每次 ADP 执行拿到 `conversation_id` 后，会作为 `sessionid` 写入结果表。
@@ -318,6 +397,21 @@ reports/adp/{KEY}/*.html      HTML 原件
 - `耗时(分)` 是多维表格数字字段，写回时必须传 number，不能传字符串。
 - 传 `"20.8"` 会触发 `NumberFieldConvFail (1254061)`。
 - 代码已统一用 `round(float(...), 1)` 写入；转换失败则跳过该字段。
+
+## 完成状态判定规则
+
+飞书表格的「完成状态」只有 5 档：`完成` / `降级完成` / `降级完成-但没模块信息` / `分析失败` / `无法分析`。判定分三层：
+
+1. **状态归一化**（`normalize_adp_status`）：ADP 返回的原始状态含“完成”但不在白名单 → 归为 `降级完成`；含“失败” → `分析失败`；其它 → `无法分析`。别名：`无法复现`→无法分析、`超时未完成`→分析失败。
+2. **拿到 HTML 报告后**（`run_adp_single`）：HTML + 断点模块 + 置信度齐全，且报告正文**不含“降级”** → `完成`；模块或置信度缺一 → `降级完成-但没模块信息`；报告正文含“降级” → `降级完成`。
+3. **写回前一致性校验**（`write_adp_to_feishu` / ADP Lookup 批量写回）：状态 ∈ (完成, 降级完成) 时强制要求 HTML + 模块 + 置信度三者齐全，缺 HTML 记 `分析失败`（归因“未拿到 HTML 报告”）。状态优先级：`完成 > 降级完成 > 降级完成-但没模块信息 > 分析失败 / 无法分析`，已有更高优先级不覆盖。
+
+> 注意：报告页顶部徽章「状态 confirmed / rejected」是 **ADP 智能体自评**的主假设判定，系统不参与；它与飞书「完成状态」是两套东西，不能混淆。
+
+**降级怎么认**（`_report_html_is_degraded`）：**只在报告本身的正文里搜“降级”二字，搜到就算降级完成**，不做其它规则（不看固定表述白名单、不剔除否定写法、不看邻近上下文）。
+
+> 搜索对象必须是报告本身，不能用智能体回复正文：回复正文是分析过程叙述，会引用被分析代码里的字样（例如本次 VCU-526902 的回复里写了“扫描被降级为‘只调度不扫描’”，描述的是被分析的代码行为），拿它判定会把正常分析误标成降级完成。
+> 报告是 React 单页应用，HTML 里绝大部分体积是脚本，取正文时先剥掉 `<script>/<style>`、注释和标签（`_report_visible_text`），再搜“降级”。
 
 ## 置信度写入规则
 
