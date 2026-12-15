@@ -377,7 +377,7 @@ def overview():
     return ok(data)
 
 
-_MAX_APP_LOG_BYTES = 1024 * 1024 * 1024  # app.log 下载上限 1GB
+_MAX_APP_LOG_BYTES = 2 * 1024 * 1024 * 1024  # app.log 下载上限 2GB
 
 
 @router.get("/api/applog/download")
