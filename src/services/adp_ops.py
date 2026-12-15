@@ -8,7 +8,9 @@ import json
 import uuid
 import subprocess
 import sys
+import threading
 from datetime import datetime
+from urllib.parse import unquote
 
 import httpx
 
@@ -112,6 +114,12 @@ def _get_adp_cfg() -> dict:
         "app_id": str(cfg.get("app_id", "") or ""),
         "space_id": str(cfg.get("space_id", "") or ""),
         "mcp_api_key": cfg.get("mcp_api_key", "") or "",
+        # 调用通道：mcp=新方案（app_id + API Key，走 MCP experience_chat）；sse=旧方案（AppKey + SSE 流式，保留备用）
+        "call_channel": str(cfg.get("call_channel", "mcp") or "mcp").lower(),
+        "mcp_url": str(cfg.get("mcp_url", "") or ""),
+        "mcp_tool": str(cfg.get("mcp_tool", "") or "experience_chat"),
+        "mcp_read_timeout": int(cfg.get("mcp_read_timeout", 1800)),
+        "visitor_id": str(cfg.get("visitor_id", "") or "jira_analysis_user"),
         "trace_report_base": cfg.get("trace_report_base", "http://127.0.0.1:8060"),
         "trace_report_folder": cfg.get("trace_report_folder", ""),
         "sse_read_timeout": int(cfg.get("sse_read_timeout", 180)),
@@ -828,6 +836,199 @@ def call_adp_sse(message: str) -> tuple:
     return call_adp_sse_stream(message)
 
 
+# ===== ADP MCP 通道（app_id + API Key，不依赖应用密钥 AppKey）=====
+# 背景：ADP 的 /adp/v2/chat 只认 body 里的 AppKey。新应用（app_id=2132302754952427009）
+# 目前没有可用的 AppKey（官方 describe_app_id_by_app_key 反查报 4505004），
+# 因此改走 MCP 网关的 experience_chat 工具：用 app_id + API Key 触发同一个智能体。
+# 旧方案（AppKey + SSE 流式）完整保留，通过配置 adp.call_channel=sse 即可切回。
+
+def _mcp_parse_body(text: str) -> dict:
+    """解析 MCP 响应体：application/json 直返，或 text/event-stream 取最后一帧 data 行。"""
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    last = []
+    for chunk in (text or "").split("\n\n"):
+        lines = [ln[5:].lstrip() for ln in chunk.splitlines() if ln.startswith("data:")]
+        if lines:
+            last = lines
+    try:
+        return json.loads("\n".join(last).strip())
+    except Exception:
+        return {"_raw": (text or "")[:400]}
+
+
+def _mcp_error_info(result: dict) -> tuple:
+    """从 MCP 返回体里提取平台错误码与错误信息，无错误时返回 ("", "")。
+
+    外层 _meta 里的 code 是包装码（如 8000999），真实业务码在 content 文本的
+    "code=4505004, msg=应用密钥无效" 中，优先取后者。
+    """
+    result = result or {}
+    meta = result.get("_meta") or {}
+    err = meta.get("com.tencent.cloud.adp/error") or {}
+    code = str(err.get("code") or "")
+    msg = ""
+    for c in (result.get("content") or []):
+        if not (isinstance(c, dict) and c.get("text")):
+            continue
+        text = c["text"]
+        m = re.search(r"code=(\d+)", text)
+        if m and m.group(1) != code:
+            code = m.group(1)
+        m2 = re.search(r"msg=(.+)$", text.strip())
+        if m2:
+            msg = m2.group(1).strip()[:300]
+        break
+    return code, msg
+
+
+def call_adp_mcp_chat(message: str, keepalive_cb=None, max_retries: int = 3,
+                      stop_event=None, conversation_id: str = None) -> tuple:
+    """通过 ADP MCP 网关调用智能体（experience_chat），返回与 SSE 通道一致的 7 元组。
+
+    鉴权用 API Key + app_id，不需要应用密钥；续接时复用 conversation_id。
+    返回: (full_text, file_urls, closeout_data, start_ts, end_ts, trace_id, signal_info)
+    """
+    import time
+    adp_cfg = _get_adp_cfg()
+    mcp_url = str(adp_cfg.get("mcp_url", "") or "")
+    api_key = str(adp_cfg.get("mcp_api_key", "") or "")
+    app_id = str(adp_cfg.get("app_id", "") or "")
+    tool_name = str(adp_cfg.get("mcp_tool", "") or "experience_chat")
+    visitor_id = str(adp_cfg.get("visitor_id", "") or "jira_analysis_user")
+    read_timeout = int(adp_cfg.get("mcp_read_timeout", 1800) or 1800)
+    if not mcp_url or not api_key or not app_id:
+        logger.error("ADP MCP 通道配置缺失: mcp_url=%s api_key=%s app_id=%s",
+                     bool(mcp_url), bool(api_key), bool(app_id))
+        return "", [], None, 0, 0, "", _build_signal(
+            "", "", "", "", False, False, "MCP 通道配置缺失（mcp_url/mcp_api_key/app_id）")
+
+    def _one_call():
+        """一次完整 MCP 会话：initialize → notifications/initialized → tools/call"""
+        with httpx.Client(verify=False, timeout=httpx.Timeout(read_timeout, connect=30)) as client:
+            headers = {"Content-Type": "application/json",
+                       "Accept": "application/json, text/event-stream",
+                       "Authorization": f"Bearer {api_key}"}
+            init = client.post(mcp_url, headers=headers, json={
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                           "clientInfo": {"name": "program16-adp", "version": "1.0"}}})
+            sid = init.headers.get("Mcp-Session-Id", "")
+            if sid:
+                headers["Mcp-Session-Id"] = sid
+            client.post(mcp_url, headers=headers, json={
+                "jsonrpc": "2.0", "method": "notifications/initialized"})
+            args = {"app_id": app_id, "query": message, "visitor_id": visitor_id,
+                    "incremental": True}
+            if conversation_id:
+                args["conversation_id"] = conversation_id
+            resp = client.post(mcp_url, headers=headers, json={
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": tool_name, "arguments": args}})
+            return _mcp_parse_body(resp.text)
+
+    t0 = time.time()
+    start_ts = int(t0 * 1000)
+    last_err = ""
+    for attempt in range(1, max_retries + 1):
+        box = {}
+
+        def _worker():
+            try:
+                box["data"] = _one_call()
+            except Exception as e:  # 网络异常/超时统一在这里捕获
+                box["exc"] = e
+
+        th = threading.Thread(target=_worker, daemon=True)
+        th.start()
+        last_keepalive = time.time()
+        # 请求是同步阻塞的：主线程负责心跳与停止信号监控
+        while th.is_alive():
+            if stop_event is not None and stop_event.is_set():
+                logger.info("ADP MCP 收到停止信号，放弃等待当前请求")
+                return "", [], None, 0, 0, "", _build_signal(
+                    "", "", "", "", False, False, "收到停止信号",
+                    conversation_id=conversation_id or "")
+            th.join(1)
+            now = time.time()
+            if keepalive_cb and now - last_keepalive >= 30:
+                keepalive_cb(round(now - t0, 1))
+                last_keepalive = now
+        if "exc" in box:
+            last_err = "%s: %s" % (type(box["exc"]).__name__, box["exc"])
+            logger.warning("ADP MCP 调用异常（第 %d/%d 次）: %s", attempt, max_retries, last_err[:200])
+            if attempt < max_retries:
+                time.sleep(min(10 * attempt, 30))
+                continue
+            return "", [], None, 0, 0, "", _build_signal(
+                "", "", "", "", False, False, last_err[:300], conversation_id=conversation_id or "")
+        data = box.get("data") or {}
+        result = data.get("result") or {}
+        err_code, err_msg = _mcp_error_info(result)
+        if err_code or result.get("isError"):
+            logger.warning("ADP MCP 平台错误: code=%s msg=%s", err_code, err_msg[:150])
+            return "", [], None, 0, 0, "", _build_signal(
+                err_code, err_msg, "", "error", False, True, "",
+                conversation_id=conversation_id or "", record_id="")
+        raw_text = ""
+        for c in (result.get("content") or []):
+            if isinstance(c, dict) and c.get("text"):
+                raw_text = c["text"]
+                break
+        end_ts = int(time.time() * 1000)
+        full_text = raw_text
+        conv_id = ""
+        trace_id = ""
+        try:
+            payload = json.loads(raw_text)
+            if isinstance(payload, dict):
+                full_text = str(payload.get("content") or raw_text)
+                conv_id = str(payload.get("conversation_id") or "")
+                trace_id = str(payload.get("request_id") or "")
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+        # 报告文件链接：agent.adp-cos.com 上的产物，供下游提取报告与下载
+        file_urls = []
+        for m in re.finditer(r'(https?://agent\.adp-cos\.com/[^\s)"\'<>\]]+)', full_text):
+            url = m.group(1).rstrip(".,;；。，、")
+            if any(f.get("url") == url for f in file_urls):
+                continue
+            file_urls.append({"name": unquote(url.split("/")[-1].split("?")[0]), "url": url})
+        # closeout 兜底：SSE 通道靠 text.replace 事件拿，MCP 通道只能从文本里正则提取
+        closeout_data = None
+        for pattern in [r'\{[^{}]*"ok"\s*:\s*true[^{}]*"html"[^{}]*\}', r'\{[^{}]*"case_id"[^{}]*\}']:
+            m = re.search(pattern, full_text)
+            if m:
+                try:
+                    closeout_data = json.loads(m.group())
+                    break
+                except json.JSONDecodeError:
+                    pass
+        logger.info("ADP MCP 分析完成: %d 字符, 耗时 %.0fs, conv=%s, 产物链接=%d",
+                    len(full_text), (end_ts - start_ts) / 1000, (conv_id or "")[:12], len(file_urls))
+        return full_text, file_urls, closeout_data, start_ts, end_ts, trace_id or conv_id, _build_signal(
+            "", "", "", "success", False, True, "",
+            conversation_id=conv_id or (conversation_id or ""), record_id="")
+
+
+def _call_adp(message: str, keepalive_cb=None, stop_event=None,
+              conversation_id: str = None, max_retries: int = 3) -> tuple:
+    """按配置选择 ADP 调用通道，返回统一的 7 元组结果。
+
+    adp.call_channel=mcp（默认）：MCP 网关 experience_chat（app_id + API Key，不需要 AppKey）
+    adp.call_channel=sse：旧方案，AppKey + SSE 流式（完整保留，随时可切回）
+    """
+    channel = str(_get_adp_cfg().get("call_channel", "mcp") or "mcp").lower()
+    if channel == "sse":
+        # 旧方案保留：AppKey + SSE 流式
+        return call_adp_sse_stream(message, keepalive_cb=keepalive_cb, max_retries=max_retries,
+                                   stop_event=stop_event, conversation_id=conversation_id)
+    return call_adp_mcp_chat(message, keepalive_cb=keepalive_cb, max_retries=max_retries,
+                             stop_event=stop_event, conversation_id=conversation_id)
+
+
 # ===== Step 3: 提取分析结果 =====
 
 def _strip_module_pid(value: str) -> str:
@@ -889,6 +1090,32 @@ def _extract_module_from_html(html_path: str) -> str:
                 val = re.sub(r'<[^>]+>', '', m.group(1)).strip()
                 if val:
                     return _strip_module_pid(val)
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_repo_from_html(html_path: str) -> str:
+    """从 HTML 报告中提取「所属仓库」值。
+
+    报告里该字段有两种写法：
+      <strong>所属仓库：</strong>PATACSettings<br>
+      <strong>所属仓库（需复核）：</strong>PATACSettings / SGMOnlineMusicS<br>
+    """
+    if not html_path or not os.path.isfile(html_path):
+        return ""
+    try:
+        with open(html_path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        m = re.search(
+            r"<strong>\s*所属仓库(?:（[^）]*）)?[：:]\s*</strong>\s*(.+?)(?:<br|<strong|</div)",
+            content, re.DOTALL)
+        if not m:
+            # 降级纯文本匹配
+            m = re.search(r"所属仓库(?:（[^）]*）)?[：:：]\s*(.+?)(?:\n|$)", content)
+        if m:
+            val = re.sub(r"<[^>]+>", "", m.group(1)).strip()
+            return val
     except Exception:
         pass
     return ""
@@ -1615,6 +1842,28 @@ def ensure_adp_field(app_token: str, table_id: str, field_name: str, field_type:
         return False
 
 
+# 目标表字段缓存：(app_token, table_id) -> 字段名集合，避免每次写回都查一次字段定义
+_TABLE_FIELDS_CACHE = {}
+
+
+def _table_has_field(app_token: str, table_id: str, field_name: str) -> bool:
+    """检查目标表是否存在某列（只读，不创建），带进程内缓存。"""
+    if not app_token or not table_id or not field_name:
+        return False
+    key = (app_token, table_id)
+    names = _TABLE_FIELDS_CACHE.get(key)
+    if names is None:
+        try:
+            from src.clients import feishu_client
+            names = {str(f.get("field_name") or "")
+                     for f in feishu_client.list_bitable_fields(app_token, table_id)}
+        except Exception as e:
+            logger.warning("ADP 表格字段查询失败 %s: %s", table_id, e)
+            return False
+        _TABLE_FIELDS_CACHE[key] = names
+    return field_name in names
+
+
 def _is_specific_module(module: str) -> bool:
     """判断模块字段是否是具体模块；—/-/unknown/未知等视为无模块信息。"""
     s = str(module or "").strip()
@@ -1633,9 +1882,34 @@ def _has_module_and_confidence(module: str, confidence: str) -> bool:
     return _is_specific_module(module) and bool(str(confidence or "").strip())
 
 
+def _report_visible_text(html: str) -> str:
+    """提取报告 HTML 的可见正文：去掉 script/style 代码块、注释和全部标签。
+
+    报告是 React 单页应用，HTML 里绝大部分体积是脚本；只看可见正文才能
+    反映人眼在报告里看到的内容。
+    """
+    s = str(html or "")
+    if not s:
+        return ""
+    s = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", s)
+    s = re.sub(r"(?s)<!--.*?-->", " ", s)
+    s = re.sub(r"(?s)<[^>]+>", " ", s)
+    return s
+
+
 def _report_is_degraded(text: str) -> bool:
-    """报告正文出现“降级”即视为降级交付。"""
+    """报告正文出现“降级”即视为降级交付。
+
+    只把报告本身的可见正文喂进来，不认智能体回复正文：回复正文是分析过程
+    叙述，会引用被分析代码里的“降级”字样（如“扫描被降级为只调度不扫描”），
+    拿它判定会把正常分析误标成降级完成。
+    """
     return "降级" in str(text or "")
+
+
+def _report_html_is_degraded(html: str) -> bool:
+    """按报告 HTML 判定是否降级交付。"""
+    return _report_is_degraded(_report_visible_text(html))
 
 
 def write_adp_to_feishu(jira_key: str, fields_dict: dict) -> dict:
@@ -1695,8 +1969,12 @@ def write_adp_to_feishu(jira_key: str, fields_dict: dict) -> dict:
         allowed = ["完成状态", "报告链接（分析报告、可观测报告）", "耗时(分)",
                     "agent分析的问题模块", "agent分析的root cause", "root cause",
                     "置信度", "分析失败归因", "traceid", "sessionid", "conversationid", "recordid",
-                    "start_time", "end_time", "traceid排查"]
+                    "start_time", "end_time", "traceid排查", "所属仓库"]
         write_fields = {k: v for k, v in fields_dict.items() if k in allowed}
+        # 目标表没有「所属仓库」列时剔除该字段，避免整批 FieldNameNotFound 失败
+        if "所属仓库" in write_fields and not _table_has_field(app_token, table_id, "所属仓库"):
+            write_fields.pop("所属仓库")
+            logger.info("ADP 目标表无「所属仓库」列，本次不写该字段: %s", table_id)
         if write_fields.get("完成状态"):
             write_fields["完成状态"] = normalize_adp_status(write_fields.get("完成状态", ""))
         if prev_root:
@@ -1876,7 +2154,7 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
     # Step 2: 构建消息 + 调用 ADP
     _progress("adp_analysis", "running")
     message = build_adp_message(jira_key, description, trigger_time, attachments)
-    full_text, file_urls, closeout_data, start_ts, end_ts, trace_id, signal_info = call_adp_sse_stream(
+    full_text, file_urls, closeout_data, start_ts, end_ts, trace_id, signal_info = _call_adp(
         message, keepalive_cb=keepalive_cb, stop_event=stop_event)
     out["trace_id"] = trace_id
     _session_id = str(signal_info.get("conversation_id") or "")
@@ -1895,7 +2173,7 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                            _safe_try + 1, jira_key)
             _progress("adp_continue", "running", f"内容安全拦截，脱敏继续（第{_safe_try+1}次）")
             try:
-                _st, _su, _sc, _ss, _se, _stid, _ssig = call_adp_sse_stream(
+                _st, _su, _sc, _ss, _se, _stid, _ssig = _call_adp(
                     CONTENT_SAFETY_CONTINUE_PROMPT,
                     keepalive_cb=keepalive_cb, stop_event=stop_event,
                     conversation_id=_conv_safety)
@@ -2069,7 +2347,7 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                 new_conv_id = uuid.uuid4().hex[:32]
                 _progress("adp_continue", "running", f"会话冲突({err_code})，换新ID重试")
                 logger.warning("ADP 会话冲突 %s，换新会话ID %s 重试", err_code, new_conv_id[:12])
-                cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = call_adp_sse_stream(
+                cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = _call_adp(
                     message, keepalive_cb=keepalive_cb, stop_event=stop_event, conversation_id=new_conv_id)
             elif need_continue:
                 # 续接必须复用原会话：优先用 response.created 里的 ConversationId
@@ -2077,7 +2355,7 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                 _progress("adp_continue", "running", f"第{cont_idx+1}轮续接")
                 logger.info("ADP 续接第%d次（prompt=%s, conv=%s）", cont_idx + 1,
                             _continue_prompt[:20], (_conv_use or "")[:12])
-                cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = call_adp_sse_stream(
+                cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = _call_adp(
                     _continue_prompt, keepalive_cb=keepalive_cb, stop_event=stop_event, conversation_id=_conv_use)
             else:
                 if err_code in TPM_LIMIT_CODES:
@@ -2098,7 +2376,7 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                     time.sleep(min(0.5, backoff - _waited))
                     _waited += 0.5
                 _conv_use = signal_info.get("conversation_id") or trace_id
-                cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = call_adp_sse_stream(
+                cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = _call_adp(
                     message, keepalive_cb=keepalive_cb, stop_event=stop_event, conversation_id=_conv_use)
             # 续接后保留第一次开始时间，结束时间更新为最后一次返回
             if need_new_session and cont_start:
@@ -2268,13 +2546,18 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
             html_module = _extract_module_from_html(local_path)
             if html_module:
                 results["agent分析的问题模块"] = html_module
-            _degraded = _report_is_degraded(full_text)
-            if not _degraded and local_path:
+            # 报告里的「所属仓库」一并提取，随每条分析结果回写表格
+            html_repo = _extract_repo_from_html(local_path)
+            if html_repo:
+                results["所属仓库"] = html_repo
+            # 降级只以报告 HTML 的可见正文为准，不看智能体回复正文
+            _degraded = False
+            if local_path:
                 try:
                     with open(local_path, "r", encoding="utf-8", errors="ignore") as _df:
-                        _degraded = _report_is_degraded(_df.read())
+                        _degraded = _report_html_is_degraded(_df.read())
                 except Exception:
-                    pass
+                    logger.warning("ADP 报告降级判定读取 HTML 失败: %s", jira_key)
             results["_report_degraded"] = _degraded
             # 拿到 HTML 但断点模块或置信度任一为空 → 降级完成-但没模块信息
             if file_token and not _has_module_and_confidence(

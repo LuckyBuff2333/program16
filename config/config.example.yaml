@@ -1,6 +1,15 @@
 # 本机配置示例：复制为 config/config.yaml 后填入真实密钥
 # 公共参数见 config/core_settings.json（已提交，不需要在这里重复）
 
+# ── ADP 平台凭据（ADP 控制台-密钥管理获取） ──
+adp:
+  # AppKey：走 ADP v2 chat 接口的 Body 字段 AppKey
+  app_key: <REPLACE_ME>
+  # MCP 网关的 API Key：走 Authorization: Bearer（traceid 取证技能使用）
+  mcp_api_key: <REPLACE_ME>
+  # dpportal 附件查询接口的 X-API-Key（也可用环境变量 ADP_ATTACH_API_KEY）
+  attach_api_key: <REPLACE_ME>
+
 diana:
   client_secret: <REPLACE_ME>
   prod_client_secret: <REPLACE_ME>

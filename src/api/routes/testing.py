@@ -6772,6 +6772,12 @@ async def test_adp_lookup(request: Request):
                     continue
                 write_fields = {k: v for k, v in results_dict.items()
                                 if not k.startswith("_") and k != "一致性判定(agent vs 真实情况)"}
+                # 目标表没有「所属仓库」列时剔除该字段，避免整批 FieldNameNotFound 失败
+                if "所属仓库" in write_fields:
+                    from src.services.adp_ops import _table_has_field as _has_field
+                    if not _has_field(app_token, table_id, "所属仓库"):
+                        write_fields.pop("所属仓库")
+                        logger.info("ADP 目标表无「所属仓库」列，本次不写该字段: %s", table_id)
                 if status:
                     write_fields["完成状态"] = status
                 write_fields.pop("原因", None)
