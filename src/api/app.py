@@ -156,6 +156,13 @@ async def _on_startup():
     except Exception as e:
         _logger.warning("附件清理调度器初始化失败（不影响主服务）: %s", e)
 
+    # 初始化每日全量回归调度器（每天 18:00）
+    try:
+        from src.services import daily_regression_job as _daily_regression
+        _daily_regression.start_scheduler()
+    except Exception as e:
+        _logger.warning("每日全量回归调度器初始化失败（不影响主服务）: %s", e)
+
     # 初始化所有者转移调度器（每天 09:00，多设备共享 claim）
     try:
         from src.services.owner_transfer_job import start_scheduler as _start_owner_transfer
@@ -364,6 +371,13 @@ async def _on_shutdown():
         _attachment_guard.stop_cleanup_scheduler()
     except Exception as e:
         _logger.warning("附件清理调度器停止失败: %s", e)
+
+    # 停止每日全量回归调度器
+    try:
+        from src.services import daily_regression_job as _daily_regression
+        _daily_regression.stop_scheduler()
+    except Exception as e:
+        _logger.warning("每日全量回归调度器停止失败: %s", e)
 
     _logger.info("服务关闭，已设置所有流程取消标志")
 
