@@ -58,7 +58,12 @@
     <el-card v-if="rows.length" shadow="never" style="margin-top:14px">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
         <span style="font-weight:600">提取结果（共 {{ rows.length }} 条，命中 {{ hitCount }}）</span>
-        <el-button type="success" size="small" plain :icon="CopyDocument" @click="copySuccessJiras">复制命中Jira号</el-button>
+        <div style="display:flex;align-items:center;gap:8px">
+          <el-tag v-if="!running && total > 0 && doneCount >= total" type="success" size="small">
+            来源JIRA字段：{{ jiraFieldCount }} 条
+          </el-tag>
+          <el-button type="success" size="small" plain :icon="CopyDocument" @click="copySuccessJiras">复制命中Jira号</el-button>
+        </div>
       </div>
       <el-table :data="rows" size="small" stripe border max-height="400">
         <el-table-column type="index" label="#" width="50" align="center"></el-table-column>
@@ -442,6 +447,9 @@ export default {
     };
   },
   computed: {
+    jiraFieldCount() {
+      return (this.rows || []).filter((r: any) => r.source === 'JIRA字段').length;
+    },
     pct() { return this.total ? Math.round((this.doneCount / this.total) * 100) : 0; },
     progressStatus() {
       if (this.doneCount < this.total) return undefined;
