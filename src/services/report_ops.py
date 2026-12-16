@@ -35,6 +35,7 @@ from src.api.routes.shared import (
     fail as _fail,
     _bitable_bulk_cache,
     _BITABLE_CACHE_TTL,
+    _pop_batch_placeholder_doc as _pop_batch_placeholder_doc,
 )
 
 logger = setup_logger("services.report_ops")
@@ -111,6 +112,25 @@ def _batch_csv_to_markdown(csv_path: str) -> str:
     return "\n".join(lines)
 
 
+def _cleanup_batch_placeholder(doc_title: str):
+    """正式批次文档上传成功后删除取号时创建的占位文档，保证一个批次号只留正式结果文档"""
+    from src.clients import feishu_client
+    m = re.search(r"线上批量执行\s+(\d{8}-\d{3,})", doc_title or "")
+    if not m:
+        return
+    placeholder = _pop_batch_placeholder_doc(m.group(1))
+    doc_id = (placeholder or {}).get("document_id", "")
+    if not doc_id:
+        return
+    try:
+        if feishu_client.delete_drive_file(doc_id, "docx"):
+            logger.info("批次占位文档已清理: %s", m.group(1))
+        else:
+            logger.warning("批次占位文档清理失败（不影响主流程）: %s, doc_id=%s", m.group(1), doc_id)
+    except Exception as e:
+        logger.warning("批次占位文档清理异常（不影响主流程）: %s, %s", m.group(1), e)
+
+
 def _upload_batch_to_cloud(csv_path: str, doc_title: str) -> str:
     """将批量执行 CSV 转为飞书在线文档并上传到云端日期子文件夹，返回文档 URL"""
     from src.clients import feishu_client
@@ -129,6 +149,8 @@ def _upload_batch_to_cloud(csv_path: str, doc_title: str) -> str:
     cloud_url = doc_result.get("url", "")
     if cloud_url:
         logger.info("批量执行记录已上传云端: %s", cloud_url)
+        # 正式文档已落地，清理取号时的占位文档
+        _cleanup_batch_placeholder(doc_title)
     return cloud_url
 
 
