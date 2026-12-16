@@ -3081,7 +3081,12 @@ def _bot_run_single_execute(chat_id: str, bugids: list, exec_mode: str = "pc"):
     _reset_cancel_event(chat_id)
     try:
         mode_label = "线上" if exec_mode == "online" else "PC"
-        _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
+        try:
+            _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
+        except Exception as e:
+            logger.error("批次号分配失败: %s", e)
+            feishu_client.send_bot_message(chat_id, f"批次号分配失败: {str(e)[:200]}")
+            return
         # 步骤1：提取触发时间
         feishu_client.send_bot_message(chat_id, f"步骤1/2：提取触发时间（{len(bugids)} 个）...")
         trigger_times = _bot_get_trigger_times(bugids)
@@ -3175,7 +3180,13 @@ def _bot_run_batch_ai(chat_id: str, jql_key: str, count: int, exec_mode: str = "
     from src.clients import jira_client as _jc
     from src.clients.base import http_post
     _reset_cancel_event(chat_id)
-    _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
+    try:
+        _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
+    except Exception as e:
+        logger.error("批次号分配失败: %s", e)
+        feishu_client.send_bot_message(chat_id, f"批次号分配失败: {str(e)[:200]}")
+        _clear_running_task(chat_id)
+        return
     try:
         jql_presets = _get_jql_presets()
         preset = jql_presets.get(jql_key)
@@ -3375,8 +3386,8 @@ def _bot_run_batch_ai_single_round(chat_id: str, jql_key: str, count: int, exec_
     from src.clients.base import http_post
     executed_set = executed_set if executed_set is not None else set()
     this_round_executed = set()
-    _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
     try:
+        _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
         jql_presets = _get_jql_presets()
         preset = jql_presets.get(jql_key)
         if not preset:
@@ -3635,8 +3646,8 @@ def _bot_prod_batch_run(chat_id: str, bugids: list, filters: dict = None,
     from src.clients import feishu_client
     _reset_cancel_event(chat_id)
     mode_label = "线上" if exec_mode == "online" else "PC"
-    _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
     try:
+        _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
         # 步骤1：多维表格去重过滤
         feishu_client.send_bot_message(chat_id, f"步骤1/3：过滤记录（{len(bugids)} 个）...")
         remaining = _bot_apply_bitable_filter(bugids, filters)
@@ -3690,8 +3701,8 @@ def _bot_prod_batch_run_continuous(chat_id: str, bugids: list, filters: dict = N
     from src.clients import feishu_client
     _reset_cancel_event(chat_id)
     mode_label = "线上" if exec_mode == "online" else "PC"
-    _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
     try:
+        _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
         # 步骤1：多维表格去重过滤（只做一次）
         feishu_client.send_bot_message(chat_id, f"步骤1/3：过滤记录（{len(bugids)} 个）...")
         remaining = _bot_apply_bitable_filter(bugids, filters)
@@ -10277,8 +10288,8 @@ def _bot_run_11_1_continuous(chat_id: str, diff_records: list, batch_size: int,
     from src.clients import feishu_client
     from src.clients.base import http_post
     _reset_cancel_event(chat_id)
-    _batch_id = _next_prod_batch_id()  # 11.1 始终线上模式
     try:
+        _batch_id = _next_prod_batch_id()  # 11.1 始终线上模式
         all_bugids = [r["jira号"] for r in diff_records if r.get("jira号")]
         if not all_bugids:
             feishu_client.send_bot_message(chat_id, "差集无可执行的 Jira 号")

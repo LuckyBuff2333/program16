@@ -9,8 +9,9 @@ import re
 import signal
 import sys
 import threading
+import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 from fastapi import Request
@@ -364,40 +365,148 @@ def get_prod_ai_url() -> str:
     return (cfg.get("prod_ai") or {}).get("url", _PROD_AI_URL_DEFAULT)
 
 
-# 线上批次号：基于云端当日“线上批量执行”文档数自动递增（多机器不重复）
+# 线上批次号：扫描云端当天所有含批次号文档取最大号 + 1，取号即建占位文档占住编号
 _PROD_BATCH_ID_LOCK = threading.Lock()
-_BATCH_ID_CACHE = {"date": "", "count": 0, "ts": 0}
-_BATCH_ID_CACHE_TTL = 120  # 缓存 2 分钟，减少飞书 API 调用
+# 本进程当天已占用序号：仅作本地占位校验，防止云端列表索引延迟导致同进程重复取号（不再缓存计数自增）
+_LOCAL_USED_BATCH_NOS = {}  # {"YYYYMMDD": set[int]}
+# 批次号 -> 占位文档 {"document_id", "url"}，正式文档上传后删除占位文档
+_BATCH_PLACEHOLDER_DOCS = {}
+_BATCH_ID_SCAN_RETRIES = 3  # 扫描云端批次号最大重试次数
+_BATCH_ID_SCAN_RETRY_WAIT = 2  # 扫描重试间隔（秒）
+_BATCH_ID_CONFLICT_RETRIES = 5  # 多机并发占号冲突重试次数
+_BATCH_ID_VERIFY_WAIT = 1.0  # 占位文档写入后等待回扫校验时间（秒）
+
+
+def _get_batch_root_folder() -> str:
+    """读取云端批次根文件夹 token，未配置直接抛错"""
+    root_folder = (load_config().get("feishu_bitable") or {}).get("batch_folder_token", "")
+    if not root_folder:
+        raise RuntimeError("未配置 feishu_bitable.batch_folder_token，无法分配线上批次号")
+    return root_folder
+
+
+def _list_cloud_batch_files() -> list:
+    """列出云端批次文件夹全部文件；空列表与异常均视为扫描失败（禁止静默回落）"""
+    from src.clients import feishu_client
+    files = feishu_client.list_folder_files(_get_batch_root_folder(), recursive=True)
+    if not files:
+        raise RuntimeError("云端批次文件夹返回空列表，疑似扫描失败")
+    return files
+
+
+def _extract_batch_max_no(files: list, today_compact: str) -> int:
+    """从云端文档标题提取当天批次号最大序号（兼容 auto_add/动态队列/回归等所有文档前缀）"""
+    max_no = 0
+    pattern = re.compile(rf"{today_compact}-(\d+)")
+    for f in files or []:
+        m = pattern.search(f.get("name", "") or "")
+        if not m:
+            continue
+        try:
+            max_no = max(max_no, int(m.group(1)))
+        except ValueError:
+            continue
+    return max_no
+
+
+def _scan_cloud_batch_max_no(today_compact: str) -> int:
+    """扫描云端当天批次号最大序号；扫描异常重试后抛错，禁止回落到 001"""
+    last_err = None
+    for attempt in range(1, _BATCH_ID_SCAN_RETRIES + 1):
+        try:
+            return _extract_batch_max_no(_list_cloud_batch_files(), today_compact)
+        except Exception as e:
+            last_err = e
+            logger.warning("扫描云端批次号失败(第 %d/%d 次): %s", attempt, _BATCH_ID_SCAN_RETRIES, e)
+            if attempt < _BATCH_ID_SCAN_RETRIES:
+                time.sleep(_BATCH_ID_SCAN_RETRY_WAIT)
+    raise RuntimeError(f"扫描云端批次号失败(已重试 {_BATCH_ID_SCAN_RETRIES} 次): {last_err}")
+
+
+def _create_batch_placeholder_doc(batch_id: str) -> dict:
+    """取号后立即在云端日期文件夹创建占位文档，将编号占用与文档落地绑定"""
+    from src.clients import feishu_client
+    from src.services.report_ops import _get_or_create_date_folder
+    date_dash = f"{batch_id[:4]}-{batch_id[4:6]}-{batch_id[6:8]}"
+    folder_token = _get_or_create_date_folder(_get_batch_root_folder(), date_dash)
+    md_content = f"# 批次占位\n\n批次号 {batch_id} 已占用，执行完成后将写入批量执行结果。"
+    doc = feishu_client.create_docx_document(
+        f"线上批量执行 {batch_id} (0/0)", md_content, folder_token=folder_token)
+    doc_id = (doc or {}).get("document_id", "")
+    if not doc_id:
+        raise RuntimeError(f"创建批次占位文档失败: {batch_id}")
+    return {"document_id": doc_id, "url": (doc or {}).get("url", "")}
+
+
+def _verify_batch_placeholder_owner(batch_id: str, my_doc_id: str) -> bool:
+    """多机并发占号仲裁：回扫云端同批次号文档，按创建时间最早者胜出，返回本进程是否胜出"""
+    time.sleep(_BATCH_ID_VERIFY_WAIT)
+    try:
+        files = _list_cloud_batch_files()
+    except Exception as e:
+        logger.warning("批次号 %s 占号回扫校验失败，按本次占位继续: %s", batch_id, e)
+        return True
+    pattern = re.compile(rf"线上批量执行\s+{re.escape(batch_id)}(?!\d)")
+    same = [f for f in files
+            if f.get("type") == "docx" and pattern.search(f.get("name", "") or "")]
+    if len(same) <= 1:
+        return True
+    winner = min(same, key=lambda f: (str(f.get("created_time", "") or "9999999999999"),
+                                       str(f.get("token", ""))))
+    if winner.get("token") == my_doc_id:
+        return True
+    logger.warning("批次号 %s 已被其他机器占用(winner=%s, mine=%s)，释放本次占位后重试",
+                   batch_id, str(winner.get("token", ""))[:12], my_doc_id[:12])
+    return False
+
+
+def _prune_batch_id_state(today_compact: str):
+    """清理非当天/前一天的本地占号与占位登记，避免内存累积"""
+    keep = {today_compact, (datetime.now() - timedelta(days=1)).strftime("%Y%m%d")}
+    for d in [d for d in _LOCAL_USED_BATCH_NOS if d not in keep]:
+        _LOCAL_USED_BATCH_NOS.pop(d, None)
+    for k in [k for k in _BATCH_PLACEHOLDER_DOCS if k[:8] not in keep]:
+        _BATCH_PLACEHOLDER_DOCS.pop(k, None)
 
 
 def _next_prod_batch_id() -> str:
-    """生成下一个线上批次号，基于云端当天已有批次文档数（多机器安全）"""
+    """生成下一个线上批次号：扫描当天所有含批次号文档取最大号 + 1，并立即建占位文档占号"""
     with _PROD_BATCH_ID_LOCK:
-        today_dash = datetime.now().strftime("%Y-%m-%d")
         today_compact = datetime.now().strftime("%Y%m%d")
-        # 缓存有效期内直接递增，避免重复请求飞书
-        if _BATCH_ID_CACHE["date"] == today_compact and (datetime.now().timestamp() - _BATCH_ID_CACHE["ts"]) < _BATCH_ID_CACHE_TTL:
-            _BATCH_ID_CACHE["count"] += 1
-            return f"{today_compact}-{_BATCH_ID_CACHE['count']:03d}"
-        # 扫描云端当天日期文件夹内的线上批次文档
-        count = 0
-        try:
-            from src.clients import feishu_client
-            root_folder = load_config().get("feishu_bitable", {}).get("batch_folder_token", "")
-            if root_folder:
-                all_files = feishu_client.list_folder_files(root_folder, recursive=True)
-                for f in all_files:
-                    if (f.get("folder", "") == today_dash
-                            and f.get("type") == "docx"
-                            and f.get("name", "").startswith("线上批量执行")):
-                        count += 1
-        except Exception:
-            pass
-        count += 1
-        _BATCH_ID_CACHE["date"] = today_compact
-        _BATCH_ID_CACHE["count"] = count
-        _BATCH_ID_CACHE["ts"] = datetime.now().timestamp()
-        return f"{today_compact}-{count:03d}"
+        _prune_batch_id_state(today_compact)
+        for _ in range(_BATCH_ID_CONFLICT_RETRIES):
+            cloud_max = _scan_cloud_batch_max_no(today_compact)
+            used = _LOCAL_USED_BATCH_NOS.setdefault(today_compact, set())
+            next_no = max(cloud_max, max(used) if used else 0) + 1
+            batch_id = f"{today_compact}-{next_no:03d}"
+            # 先在本地登记占号，再落地云端占位文档；落地失败撤销登记并抛错
+            used.add(next_no)
+            try:
+                doc = _create_batch_placeholder_doc(batch_id)
+            except Exception:
+                used.discard(next_no)
+                raise
+            if not _verify_batch_placeholder_owner(batch_id, doc["document_id"]):
+                # 并发冲突落败：清理占位与本地登记后重新扫描取号
+                used.discard(next_no)
+                try:
+                    from src.clients import feishu_client
+                    feishu_client.delete_drive_file(doc["document_id"], "docx")
+                except Exception as e:
+                    logger.warning("删除冲突占位文档失败: %s, %s", batch_id, e)
+                continue
+            _BATCH_PLACEHOLDER_DOCS[batch_id] = doc
+            logger.info("分配线上批次号: %s，占位文档: %s", batch_id, doc.get("url", ""))
+            return batch_id
+        raise RuntimeError(f"分配线上批次号失败：连续 {_BATCH_ID_CONFLICT_RETRIES} 次并发冲突")
+
+
+def _pop_batch_placeholder_doc(batch_id: str) -> dict:
+    """取出并移除批次号对应的占位文档登记（正式文档上传后清理占位用）"""
+    if not batch_id:
+        return {}
+    with _PROD_BATCH_ID_LOCK:
+        return _BATCH_PLACEHOLDER_DOCS.pop(batch_id, {})
 
 
 def get_prod_ai_cfg() -> dict:

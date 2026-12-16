@@ -103,17 +103,29 @@ _RECENT_SINGLE_TTL = 180  # 3 分钟
 # —— 动态队列单条提交缓冲区：每满 20 条自动写入云端批次文档，用于去重 ——
 _single_submit_buffer = []  # [{jira号, 执行结果, 触发时间, 执行时间, 备注, 触发来源}]
 _SINGLE_SUBMIT_FLUSH_SIZE = 20
+_SINGLE_SUBMIT_BATCH_LOCK = threading.Lock()
+_single_submit_batch_id = None  # 当前补给缓冲区的线上批次号（首次提交时取号占位）
+
+
+def _ensure_single_submit_batch_id() -> str:
+    """动态队列补给缓冲区首次提交时取号占位，同批后续提交复用该批次号"""
+    global _single_submit_batch_id
+    with _SINGLE_SUBMIT_BATCH_LOCK:
+        if not _single_submit_batch_id:
+            _single_submit_batch_id = _next_prod_batch_id()
+        return _single_submit_batch_id
 
 
 def _flush_single_submit_buffer():
     """将动态队列单条提交缓冲区写为云端批次文档，用于后续去重扫描"""
-    global _single_submit_buffer
+    global _single_submit_buffer, _single_submit_batch_id
     if not _single_submit_buffer:
         return
     import csv as _csv
     from src.services.report_ops import _upload_batch_to_cloud
     buf = list(_single_submit_buffer)
     _single_submit_buffer.clear()
+    batch_id = _single_submit_batch_id
     now = datetime.now()
     date_str = now.strftime("%Y-%m-%d")
     time_str = now.strftime("%H%M%S")
@@ -131,10 +143,18 @@ def _flush_single_submit_buffer():
                                  r.get("开始时间", ""),
                                  r.get("备注", ""), r.get("分析并发数", ""), r.get("下载并发数", ""),
                                  r.get("模型", ""), r["触发来源"]])
-        title = f"动态队列 {date_str} {time_str} ({success_count}/{len(buf)})"
+        if batch_id:
+            title = f"线上批量执行 {batch_id} 动态队列 {date_str} {time_str} ({success_count}/{len(buf)})"
+        else:
+            title = f"动态队列 {date_str} {time_str} ({success_count}/{len(buf)})"
         _upload_batch_to_cloud(csv_path, title)
         _invalidate_executed_keys_cache()
         logger.info("动态队列补给批次已写入云端: %s (%d条)", title, len(buf))
+        # 写入成功后才释放当前批次号；写入失败时保留批次号随数据回退
+        if batch_id:
+            with _SINGLE_SUBMIT_BATCH_LOCK:
+                if _single_submit_batch_id == batch_id:
+                    _single_submit_batch_id = None
     except Exception as e:
         logger.warning("动态队列补给批次写入失败: %s", e)
         # 写入失败时把数据放回缓冲区，不丢失
@@ -250,7 +270,7 @@ async def batch_ai_single(request: Request):
         from src.clients.base import http_post
         loop = asyncio.get_event_loop()
         if exec_mode == "online":
-            payload = _build_prod_ai_payload(bugid, exec_time)
+            payload = _build_prod_ai_payload(bugid, exec_time, batch_id=_ensure_single_submit_batch_id())
             resp = await loop.run_in_executor(
                 None, lambda: http_post(_get_prod_ai_url(), payload, timeout=_get_prod_ai_cfg()["timeout"]))
         else:
@@ -3232,7 +3252,12 @@ async def test_prod_batch_run(request: Request):
         from src.api.routes.shared import prod_batch_stop_event as stop_event
         stop_event.clear()
         batch_start_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
+        try:
+            _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
+        except Exception as e:
+            logger.error("分配线上批次号失败: %s", e)
+            yield f"data: {_json.dumps({'type': 'error', 'message': f'批次号分配失败: {e}'}, ensure_ascii=False)}\n\n"
+            return
         loop = asyncio.get_event_loop()
         run_bugids = list(bugids)  # 局部副本，避免闭包变量赋值冲突
         # 提取触发时间（优先前端已传入 > 云端缓存 > 重新提取）
@@ -4201,7 +4226,12 @@ async def auto_detect_run(request: Request):
         from src.clients import jira_client, feishu_client
         from src.clients.base import http_post
         loop = asyncio.get_event_loop()
-        _batch_id = _next_prod_batch_id()
+        try:
+            _batch_id = _next_prod_batch_id()
+        except Exception as e:
+            logger.error("自动检测: 分配线上批次号失败: %s", e)
+            yield f"data: {_json.dumps({'type': 'error', 'message': f'批次号分配失败: {e}'}, ensure_ascii=False)}\n\n"
+            return
         round_num = 0
         total_executed = 0
         total_success = 0
@@ -4356,7 +4386,7 @@ async def auto_detect_run(request: Request):
                                          batch_start, r.get("开始时间", ""), r.get("备注", ""),
                                          _batch_meta["分析并发数"], _batch_meta["下载并发数"],
                                          _batch_meta["模型"], _batch_meta["触发来源"]])
-                doc_title = f"auto_add {date_str} {time_str} ({success_count}/{len(results)})"
+                doc_title = f"线上批量执行 {_batch_id} auto_add {date_str} {time_str} ({success_count}/{len(results)})"
                 cloud_url = _upload_batch_to_cloud(batch_csv, doc_title)
             except Exception as e:
                 cloud_url = ""
@@ -4585,7 +4615,12 @@ async def regression_run(request: Request):
         _http_base.set_http_cancel_check(_stop_event.is_set)
         _batch_start = datetime.now()
         _batch_start_str = _batch_start.strftime("%Y-%m-%d %H:%M:%S")
-        _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
+        try:
+            _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
+        except Exception as e:
+            logger.error("回归执行: 分配线上批次号失败: %s", e)
+            yield f"data: {_json.dumps({'type': 'error', 'message': f'批次号分配失败: {e}'}, ensure_ascii=False)}\n\n"
+            return
         loop = asyncio.get_event_loop()
         # 读取配置中的 Jira 号字段名
         cfg = load_config().get("feishu_bitable", {})
@@ -4750,7 +4785,10 @@ async def regression_run(request: Request):
                                      r.get("开始时间", ""), r.get("备注", ""),
                                      _batch_meta["分析并发数"], _batch_meta["下载并发数"],
                                      _batch_meta["模型"], _batch_meta["触发来源"], mode_label])
-            doc_title = f"回归执行 {mode_label} {_batch_start.strftime('%Y-%m-%d')} {_batch_start.strftime('%H%M%S')} ({total_success}/{len(all_results)}, {total_rounds}轮)"
+            if exec_mode == "online" and _batch_id:
+                doc_title = f"线上批量执行 {_batch_id} 回归执行 {mode_label} {_batch_start.strftime('%Y-%m-%d')} {_batch_start.strftime('%H%M%S')} ({total_success}/{len(all_results)}, {total_rounds}轮)"
+            else:
+                doc_title = f"回归执行 {mode_label} {_batch_start.strftime('%Y-%m-%d')} {_batch_start.strftime('%H%M%S')} ({total_success}/{len(all_results)}, {total_rounds}轮)"
             cloud_url = _upload_batch_to_cloud(batch_csv, doc_title)
         except Exception as e:
             cloud_url = ""
@@ -4983,7 +5021,12 @@ async def regression_form_run(request: Request):
         from src.services.report_ops import _upload_batch_to_cloud
         from src.api.routes.shared import form_exec_stop_event as _stop_event
         _stop_event.clear()
-        _batch_id = _next_prod_batch_id()  # 表单查找回归始终为线上模式
+        try:
+            _batch_id = _next_prod_batch_id()  # 表单查找回归始终为线上模式
+        except Exception as e:
+            logger.error("表单查找回归: 分配线上批次号失败: %s", e)
+            yield f"data: {_json.dumps({'type': 'error', 'message': f'批次号分配失败: {e}'}, ensure_ascii=False)}\n\n"
+            return
         from src.clients import base as _http_base
         _http_base.set_http_cancel_check(_stop_event.is_set)
         cfg = load_config().get("feishu_bitable", {})
@@ -5050,7 +5093,7 @@ async def regression_form_run(request: Request):
                 for r in all_results:
                     writer.writerow([r[jira_col], r["执行结果"], trigger_times.get(r[jira_col], ""),
                                      r.get("执行时间", ""), r.get("开始时间", ""), r.get("备注", ""), "线上"])
-            doc_title = f"表单查找回归 {date_str} {time_str} ({total_success}/{len(all_results)})"
+            doc_title = f"线上批量执行 {_batch_id} 表单查找回归 {date_str} {time_str} ({total_success}/{len(all_results)})"
             cloud_url = _upload_batch_to_cloud(batch_csv, doc_title)
         except Exception as e:
             logger.warning("表单查找回归: 保存失败: %s", e)
@@ -5972,7 +6015,12 @@ async def form_exec(request: Request):
         from src.clients.base import http_post
         from src.api.routes.shared import form_exec_stop_event as _stop_event
         _stop_event.clear()
-        _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
+        try:
+            _batch_id = _next_prod_batch_id() if exec_mode == "online" else None
+        except Exception as e:
+            logger.error("表单执行: 分配线上批次号失败: %s", e)
+            yield f"data: {_json.dumps({'type': 'error', 'message': f'批次号分配失败: {e}'}, ensure_ascii=False)}\n\n"
+            return
         loop = asyncio.get_event_loop()
         cfg = load_config()
         cfg_api = cfg.get("ai_log_api", {})
@@ -6149,7 +6197,10 @@ async def form_exec(request: Request):
                                      r.get("执行时间", ""), r.get("开始时间", ""), r.get("备注", ""),
                                      _batch_meta["分析并发数"], _batch_meta["下载并发数"],
                                      _batch_meta["模型"], _batch_meta["触发来源"], mode_label])
-            doc_title = f"表单执行 {mode_label} {date_str} {time_str} ({total_success}/{len(all_results)}, {total_rounds}轮)"
+            if exec_mode == "online" and _batch_id:
+                doc_title = f"线上批量执行 {_batch_id} 表单执行 {mode_label} {date_str} {time_str} ({total_success}/{len(all_results)}, {total_rounds}轮)"
+            else:
+                doc_title = f"表单执行 {mode_label} {date_str} {time_str} ({total_success}/{len(all_results)}, {total_rounds}轮)"
             cloud_url = _upload_batch_to_cloud(batch_csv, doc_title)
         except Exception as e:
             logger.warning("表单执行: 保存失败: %s", e)
