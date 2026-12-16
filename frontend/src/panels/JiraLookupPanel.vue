@@ -54,13 +54,13 @@
 
           <el-table :data="displayedRows" size="small" stripe border max-height="520"
             :default-sort="{ prop: 'key', order: 'ascending' }">
-            <el-table-column prop="key" label="Jira 号" width="150" sortable>
+            <el-table-column prop="key" label="Jira 号" min-width="220" sortable>
               <template #default="{ row }">
                 <span style="font-weight:600;color:#409eff">{{ row.key }}</span>
               </template>
             </el-table-column>
-            <el-table-column prop="created" label="创建日期" width="140" sortable></el-table-column>
-            <el-table-column prop="status" label="状态" width="120" sortable>
+            <el-table-column prop="created" label="创建日期" min-width="200" sortable></el-table-column>
+            <el-table-column prop="status" label="状态" min-width="160" sortable>
               <template #default="{ row }">
                 <el-tag size="small" :type="statusType(row.status)">{{ row.status }}</el-tag>
               </template>
