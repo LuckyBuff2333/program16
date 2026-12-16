@@ -5809,6 +5809,10 @@ def _ocr_top_right_clock(frame) -> str:
 def _extract_time_from_archive_video(issue: dict, attachments: list, headers: dict,
                                      timeout: int, bugid: str = "") -> str:
     """压缩包第一层有视频时：解出视频 OCR，再用包内 main 文件名日期匹配。"""
+    # 优先采用 Jira「问题发生时间」字段（人工填写）：有值直接采用，跳过常规提取
+    field_tt = jira_client.extract_problem_time_field(issue)
+    if field_tt:
+        return field_tt
     import tempfile
     import zipfile
 
@@ -5871,6 +5875,10 @@ def _extract_raw_time_without_logs(issue: dict, attachments: list, timeout: int 
     只读视频/评论/文本/图片；不下载 gmlogger/压缩包。时间只有时分时，
     用 gmlogger 文件名日期补日期；完整日期时间不拼；无年份补当前年。
     """
+    # 优先采用 Jira「问题发生时间」字段（人工填写）：有值直接采用，跳过常规提取
+    field_tt = jira_client.extract_problem_time_field(issue)
+    if field_tt:
+        return field_tt
     import re as _re
     import tempfile
     from src.clients import jira_client as _jc
@@ -7316,6 +7324,10 @@ def _fix_video_time_against_created(issue: dict, ts: str) -> str:
 def _diag_extract_time_from_video_simple(issue: dict, stop_event=None,
                                          ignore_archive_limit: bool = False) -> str:
     """视频提取入口（带创建时间纠偏 + 统一时间约束）"""
+    # 优先采用 Jira「问题发生时间」字段（人工填写）：有值直接采用，跳过视频 OCR
+    field_tt = jira_client.extract_problem_time_field(issue)
+    if field_tt:
+        return field_tt
     ts = _diag_extract_time_from_video_simple_impl(
         issue, stop_event=stop_event, ignore_archive_limit=ignore_archive_limit)
     _key = str(issue.get("key") or "")
@@ -8384,6 +8396,10 @@ def _diag_extract_time_from_images(issue: dict, headers: dict, timeout: int, bug
     candidates_out：传入列表时，收集全部图片候选时间（已补全日期），
     供上游用 main 命中校验挑选差距最小的一个。
     """
+    # 优先采用 Jira「问题发生时间」字段（人工填写）：有值直接采用，跳过图片 OCR
+    field_tt = jira_client.extract_problem_time_field(issue)
+    if field_tt:
+        return field_tt, "JIRA字段"
     time_str, detail = _diag_extract_time_from_images_impl(
         issue, headers, timeout, bugid=bugid, stop_event=stop_event,
         candidates_out=candidates_out)

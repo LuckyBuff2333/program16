@@ -78,6 +78,7 @@
             <el-tag v-else-if="row.source === 'video_ocr' || row.source === '视频拼接'" type="warning" size="small">视频拼接</el-tag>
             <el-tag v-else-if="row.source === 'image_ocr' || row.source === '图片拼接'" size="small">图片拼接</el-tag>
             <el-tag v-else-if="row.source === '评论'" type="success" size="small">评论</el-tag>
+            <el-tag v-else-if="row.source === 'JIRA字段'" type="success" size="small">JIRA字段</el-tag>
             <el-tag v-else-if="row.source === '文本'" type="info" size="small">文本</el-tag>
             <el-tag v-else-if="row.source === '附件名兜底'" type="warning" size="small">附件名兜底</el-tag>
             <el-tag v-else-if="row.source === '人工修改'" type="info" size="small">人工修改</el-tag>

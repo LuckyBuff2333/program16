@@ -17,6 +17,7 @@ import os
 import shutil
 import threading
 import time
+from datetime import datetime, timedelta
 
 from src.config import PROJECT_ROOT, load_config, setup_logger
 
@@ -38,7 +39,8 @@ CACHE_TTL_SECONDS = 7 * 24 * 60 * 60            # 缓存有效期 7 天，超过
 # 缓存总量上限：已取消（原先 5GB）。大体积 rar 分卷场景下该上限会误删仍在使用的附件，
 # 过期控制完全交由 CACHE_TTL_SECONDS，不再做容量裁剪。
 MAX_CACHE_BYTES = 0                             # 0 表示不启用容量上限
-_CLEANUP_INTERVAL = 7 * 24 * 60 * 60            # 维护清理间隔 7 天，仅在启动时执行
+# 清理计划：每周三上午 10:00、每周日晚上 18:00（weekday：周一=0 … 周日=6）
+CLEANUP_SCHEDULE = ((2, 10, 0), (6, 18, 0))
 _CLEANUP_TS_FILE = os.path.join(PROJECT_ROOT, "data", ".last_maintenance_ts")
 _CLEANUP_RETRY_TS_FILE = os.path.join(PROJECT_ROOT, "data", ".last_cleanup_retry_ts")
 
@@ -276,26 +278,57 @@ def cleanup_stale_temp(hours: int = 24) -> int:
     return removed
 
 
-def maintenance() -> None:
-    """启动时维护：清理过期缓存与残留临时目录。
+def _last_schedule_point(now: float) -> float:
+    """返回不晚于 now 的最近一个计划清理点时间戳。
 
+    计划点由 CLEANUP_SCHEDULE 定义（每周三 10:00、每周日 18:00），
+    用来判断「本轮计划点是否已经清理过」。
+    """
+    dt = datetime.fromtimestamp(now)
+    latest = 0.0
+    for weekday, hour, minute in CLEANUP_SCHEDULE:
+        # 本周该星期几的计划点，再回退到不晚于今天的那一周
+        days_back = (dt.weekday() - weekday) % 7
+        cand = (dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                - timedelta(days=days_back)).timestamp()
+        if cand <= now and cand > latest:
+            latest = cand
+    return latest
+
+
+def _schedule_desc() -> str:
+    """计划点可读描述（用于日志）"""
+    names = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+    return "、".join(f"每{names[w]} {h:02d}:{m:02d}" for w, h, m in CLEANUP_SCHEDULE)
+
+
+def maintenance() -> None:
+    """按周计划维护：清理过期缓存与残留临时目录。
+
+    清理时点：每周三上午 10:00、每周日晚上 18:00（见 CLEANUP_SCHEDULE）。
     行为说明：
     - 仅在 CLEANUP_ENABLED_HOSTS 列出的主机上执行，其他环境保持原有行为不变
-    - 正常情况每 7 天触发一次（时间戳文件记录上次执行时间）
+    - 到达计划点后首次触发即执行清理；计划点未运行则由调度线程补做
+    - 清理内容：删除超过 CACHE_TTL_SECONDS 的附件缓存、超过 24 小时的临时目录
     - 单项清理失败时原地重试最多 CLEANUP_MAX_ATTEMPTS 次（间隔 CLEANUP_RETRY_DELAY）
     - 重试仍失败则不写入维护时间戳，改为记录重试时间戳，30 分钟后再次尝试，
-      避免因一次偶发失败（如文件被占用）而把清理推迟到下一个 7 天周期
+      避免因一次偶发失败（如文件被占用）而把清理推迟到下一个计划点
     """
     if not _cleanup_enabled_on_host():
         return
 
     now = time.time()
     last_ts = _read_ts(_CLEANUP_TS_FILE)
-    if now - last_ts < _CLEANUP_INTERVAL:
-        # 未到周期；若上次清理失败过，则按较短间隔补偿重试
-        if now - _read_ts(_CLEANUP_RETRY_TS_FILE) < CLEANUP_RETRY_INTERVAL:
+    retry_ts = _read_ts(_CLEANUP_RETRY_TS_FILE)
+    due_point = _last_schedule_point(now)
+    if last_ts >= due_point:
+        # 本轮计划点已清理过；仅当上次清理失败时，按较短间隔补偿重试
+        if retry_ts <= 0 or now - retry_ts < CLEANUP_RETRY_INTERVAL:
             return
         logger.info("检测到上次清理未完成，启动补偿重试")
+    elif retry_ts > 0 and now - retry_ts < CLEANUP_RETRY_INTERVAL:
+        # 上次清理失败且尚未到重试间隔：跳过，避免频繁重试
+        return
 
     cache_ok, cache_removed = _run_with_retry(prune_cache, "附件缓存清理")
     temp_ok, temp_removed = _run_with_retry(cleanup_stale_temp, "临时目录清理")
@@ -318,6 +351,11 @@ def maintenance() -> None:
 
 _DOWNLOAD_SEM = None
 _DOWNLOAD_SEM_LOCK = threading.Lock()
+
+# 清理调度线程（每周三 10:00 / 周日 18:00 触发维护清理）
+_cleanup_scheduler_thread = None
+_cleanup_scheduler_stop = None
+_CLEANUP_CHECK_INTERVAL = 300      # 调度检查间隔 5 分钟（足够覆盖整点触发）
 
 
 def _get_download_sem():
@@ -397,3 +435,42 @@ def stream_download(url: str, headers: dict, dest_path: str, timeout=60,
         except OSError:
             pass
         raise
+
+
+def _cleanup_scheduler_loop():
+    """清理调度循环：定期检查是否到达计划清理点。
+
+    计划点为每周三 10:00 与每周日 18:00，由 maintenance() 内部判定；
+    服务重启后会补做已错过的计划点（清掉超过 TTL 的缓存）。
+    """
+    while not _cleanup_scheduler_stop.is_set():
+        try:
+            maintenance()
+        except Exception as e:
+            logger.warning("附件清理调度器异常: %s", e)
+        _cleanup_scheduler_stop.wait(_CLEANUP_CHECK_INTERVAL)
+
+
+def start_cleanup_scheduler():
+    """启动清理调度线程（仅清理启用主机生效），幂等。"""
+    global _cleanup_scheduler_thread, _cleanup_scheduler_stop
+    if not _cleanup_enabled_on_host():
+        logger.info("当前主机未启用附件自动清理，清理调度器不启动")
+        return
+    if _cleanup_scheduler_thread and _cleanup_scheduler_thread.is_alive():
+        return
+    _cleanup_scheduler_stop = threading.Event()
+    _cleanup_scheduler_thread = threading.Thread(
+        target=_cleanup_scheduler_loop, name="attachment-cleanup-scheduler", daemon=True)
+    _cleanup_scheduler_thread.start()
+    logger.info("附件清理调度器已启动（计划：%s）", _schedule_desc())
+
+
+def stop_cleanup_scheduler():
+    """停止清理调度线程。"""
+    global _cleanup_scheduler_thread, _cleanup_scheduler_stop
+    if _cleanup_scheduler_stop:
+        _cleanup_scheduler_stop.set()
+    if _cleanup_scheduler_thread and _cleanup_scheduler_thread.is_alive():
+        _cleanup_scheduler_thread.join(timeout=5)
+    _cleanup_scheduler_thread = None

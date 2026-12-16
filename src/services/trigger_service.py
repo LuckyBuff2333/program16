@@ -235,21 +235,27 @@ async def generate_extract_events(
             attachments = fields.get("attachment") or []
             has_video = any((a.get("filename", "") or "").lower().endswith(video_suffixes) for a in attachments)
 
-            tt, src = "", ""
-            if video_first and has_video:
+            # 来源与提取结果同用 source 变量，保证进度事件能回传真实来源
+            tt, source = "", ""
+            # 优先采用 Jira「问题发生时间」字段（人工填写）：有值即直接采用，跳过常规提取；
+            # 字段为「无」/空/历史工单无此字段时，继续走原有时间提取链路
+            _field_tt = jira_client.extract_problem_time_field(issue)
+            if _field_tt:
+                tt, source = _field_tt, "JIRA字段"
+            if not tt and video_first and has_video:
                 tt = await loop.run_in_executor(None, video_extractor, issue)
-                src = "视频+gmlogger"
+                source = "视频+gmlogger"
             if not tt:
                 tt = jira_client.extract_trigger_time_from_issue(issue, skip_attachment=True)
-                src = "标准提取"
+                source = "标准提取"
             if not tt and not video_first and has_video:
                 tt = await loop.run_in_executor(None, video_extractor, issue)
-                src = "视频兑底"
+                source = "视频兑底"
             # 附件文件名最终兑底（需命中包内 main 时间/文本附件内容）
             if not tt:
                 tt = await loop.run_in_executor(None, jira_client.extract_attachment_time_verified, issue)
                 if tt:
-                    src = "附件名"
+                    source = "附件名"
 
             if tt:
                 old = old_times.get(bugid, "")

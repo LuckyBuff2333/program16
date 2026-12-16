@@ -149,6 +149,13 @@ async def _on_startup():
     except Exception as e:
         _logger.warning("待执行播报调度器初始化失败（不影响主服务）: %s", e)
 
+    # 初始化附件清理调度器（每周三 10:00 / 周日 18:00）
+    try:
+        from src.core import attachment_guard as _attachment_guard
+        _attachment_guard.start_cleanup_scheduler()
+    except Exception as e:
+        _logger.warning("附件清理调度器初始化失败（不影响主服务）: %s", e)
+
     # 初始化所有者转移调度器（每天 09:00，多设备共享 claim）
     try:
         from src.services.owner_transfer_job import start_scheduler as _start_owner_transfer
@@ -350,6 +357,13 @@ async def _on_shutdown():
         _shared._DIAG_EXECUTOR.shutdown(wait=False)
         _shared._DIAG_EXECUTOR = None
         _logger.info("诊断线程池已关闭")
+
+    # 停止附件清理调度器
+    try:
+        from src.core import attachment_guard as _attachment_guard
+        _attachment_guard.stop_cleanup_scheduler()
+    except Exception as e:
+        _logger.warning("附件清理调度器停止失败: %s", e)
 
     _logger.info("服务关闭，已设置所有流程取消标志")
 
