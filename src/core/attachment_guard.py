@@ -20,6 +20,7 @@ import time
 from datetime import datetime, timedelta
 
 from src.config import PROJECT_ROOT, load_config, setup_logger
+from src.core import host_guard
 
 logger = setup_logger("attachment_guard")
 
@@ -45,7 +46,7 @@ _CLEANUP_TS_FILE = os.path.join(PROJECT_ROOT, "data", ".last_maintenance_ts")
 _CLEANUP_RETRY_TS_FILE = os.path.join(PROJECT_ROOT, "data", ".last_cleanup_retry_ts")
 
 # 自动清理仅在本机生效：避免改动影响其他部署环境
-CLEANUP_ENABLED_HOSTS = {"aiagentladt-HP-Z8-G5-Workstation-Desktop-PC"}
+CLEANUP_ENABLED_HOSTS = host_guard.ENABLED_HOSTS
 CLEANUP_MAX_ATTEMPTS = 3                        # 单次维护内单项清理的最大尝试次数
 CLEANUP_RETRY_DELAY = 2.0                       # 相邻两次尝试的间隔（秒）
 CLEANUP_RETRY_INTERVAL = 30 * 60                # 清理失败后的下次重试间隔（30 分钟）
@@ -209,12 +210,7 @@ def prune_cache(ttl_seconds: int = CACHE_TTL_SECONDS) -> int:
 
 def _cleanup_enabled_on_host() -> bool:
     """判断当前主机是否启用自动清理（仅本机生效）"""
-    try:
-        import socket
-        return socket.gethostname() in CLEANUP_ENABLED_HOSTS
-    except Exception:
-        # 拿不到主机名时保守处理：不执行自动清理
-        return False
+    return host_guard.is_enabled_host()
 
 
 def _run_with_retry(func, label: str) -> tuple:

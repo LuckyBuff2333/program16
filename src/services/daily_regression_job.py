@@ -6,9 +6,11 @@
 - 全量回归：由本任务在每天 18:00 统一执行，结果沉淀为 HTML 报告。
 
 执行要点：
+- 仅本机执行：主机不在 host_guard.ENABLED_HOSTS 白名单内时不启动调度器，
+  其它电脑不产生任何测试负载
 - 触发时点：每天 18:00；服务在时点未运行，则当天启动后补跑一次
 - 执行方式：子进程调用当前解释器跑 pytest，产出 allure 标准结果
-- 报告产物：reports/allure-report/daily_regression/<时间戳>/index.html
+- 报告产物：reports/allure-report/daily_regression/<时间戳>/index.html（仅本地，不进版本库）
 - 保留策略：最近 7 天，超期结果与报告自动删除
 - 开关：params.daily_regression_enabled（默认启用）
 """
@@ -23,7 +25,7 @@ import threading
 from datetime import datetime, timedelta
 
 from src.config import PROJECT_ROOT, load_config, setup_logger
-from src.core import test_report
+from src.core import host_guard, test_report
 
 logger = setup_logger("daily_regression")
 
@@ -37,7 +39,12 @@ REPORT_ROOT = os.path.join(PROJECT_ROOT, "reports", "allure-report", "daily_regr
 
 
 def _enabled() -> bool:
-    """是否启用每日全量回归（params.daily_regression_enabled，默认启用）"""
+    """是否启用每日全量回归。
+
+    双重条件：本机在白名单内（仅这台电脑跑），且配置未显式关闭。
+    """
+    if not host_guard.is_enabled_host():
+        return False
     try:
         params = load_config().get("params") or {}
         return bool(params.get("daily_regression_enabled", True))
