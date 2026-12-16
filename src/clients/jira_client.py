@@ -1281,6 +1281,11 @@ def _extract_trigger_time_with_capture_guard(issue: dict, return_source: bool = 
 
 
 def extract_trigger_time_from_issue(issue: dict, return_source: bool = False, skip_attachment: bool = False):
+    # 优先采用 Jira「问题发生时间」字段（人工填写）：有值直接作为问题发生时间，跳过后续提取。
+    # 该值是人工确认的权威时间，不做“晚于抓包时间”等合理性过滤。
+    field_tt = extract_problem_time_field(issue)
+    if field_tt:
+        return (field_tt, "JIRA字段") if return_source else field_tt
     value = _extract_trigger_time_with_capture_guard(
         issue, return_source=return_source, skip_attachment=skip_attachment)
     if return_source and isinstance(value, tuple):
@@ -1459,3 +1464,31 @@ def extract_trigger_time_from_comments(comments: list) -> str:
     closest = min(unique_times, key=lambda t: abs(t[1].timestamp() - mean_ts))
     logger.info("从评论中提取到 %d 个时间（去重后 %d 个），均值附近最近: %s", len(all_times), len(unique_times), closest[0])
     return closest[0]
+
+
+# Jira「问题发生时间」自定义字段（datetime 类型），人工填写值，作为提取的首选来源
+PROBLEM_TIME_FIELD_ID = "customfield_14115"
+# 字段值为空/无时的占位文案（JIRA 页面显示「无」时 API 返回 None，这里兼容字符串形态）
+_EMPTY_FIELD_TEXTS = {"", "无", "none", "null", "n/a", "-", "--"}
+
+
+def extract_problem_time_field(issue: dict) -> str:
+    """读取 Jira「问题发生时间」自定义字段，返回标准时间字符串；无值返回空串。
+
+    该字段由人工在 Jira 页面填写，属权威「问题发生时间」，批量提取时优先采用，
+    有值即跳过常规提取链路。字段为新增字段，历史工单可能不存在该键，
+    同样按无值处理并继续走常规提取。
+    """
+    fields = issue.get("fields") or {}
+    raw = fields.get(PROBLEM_TIME_FIELD_ID)
+    if raw is None:
+        return ""
+    text = str(raw).strip()
+    if text.lower() in _EMPTY_FIELD_TEXTS:
+        return ""
+    # JIRA datetime 字段形如 2026-12-15T08:17:00.000+0800，截断时区后按标准格式解析
+    parsed = _parse_datetime_string(text[:19])
+    if not parsed:
+        logger.info("Jira 问题发生时间字段值无法解析: %s", text)
+        return ""
+    return parsed[0]

@@ -147,6 +147,12 @@ def _extract_time_common(issue: dict, attachments: list, img_headers: dict,
     )
     from src.clients.jira_client import extract_logcat_time
 
+    # 优先采用 Jira「问题发生时间」字段（人工填写）：有值直接采用，跳过常规提取链路
+    field_tt = _jc.extract_problem_time_field(issue)
+    if field_tt:
+        logger.info("工单 %s 命中 Jira 问题发生时间字段: %s", bugid, field_tt)
+        return field_tt, "JIRA字段"
+
     def _stopped():
         return bool(stop_event is not None and stop_event.is_set())
 
@@ -830,7 +836,10 @@ async def re_extract(req: BugidListRequest, request: Request):
             await asyncio.sleep(0)
             try:
                 issue = await loop.run_in_executor(None, _jc.fetch_issue, bugid)
-                tt = await loop.run_in_executor(None, _diag_extract_time_from_video_simple, issue)
+                # 优先采用 Jira「问题发生时间」字段（人工填写）：有值直接采用，跳过常规提取
+                tt = _jc.extract_problem_time_field(issue)
+                if not tt:
+                    tt = await loop.run_in_executor(None, _diag_extract_time_from_video_simple, issue)
                 if not tt:
                     tt = await loop.run_in_executor(None, lambda iss=issue: _jc.extract_trigger_time_from_issue(iss, skip_attachment=True))
                 # 图片 OCR 兑底
@@ -1124,6 +1133,12 @@ async def batch_extract_time(request: Request):
                 issue = _jc.fetch_issue(bugid)
                 if _stop_event.is_set():
                     return bugid, "", "stopped", "已停止"
+                # 优先采用 Jira「问题发生时间」字段（人工填写）：有值即作为问题发生时间，跳过常规提取；
+                # 字段为「无」/空/历史工单无此字段时，继续走原有时间提取链路
+                _field_tt = _jc.extract_problem_time_field(issue)
+                if _field_tt:
+                    logger.info("工单 %s 命中 Jira 问题发生时间字段: %s", bugid, _field_tt)
+                    return bugid, _field_tt, "JIRA字段", None
                 fields = issue.get("fields") or {}
                 attachments = fields.get("attachment") or []
                 # 预检：无任何可提取日志的附件则直接跳过，节省时间
@@ -1556,7 +1571,11 @@ async def compare_extract_time(file: UploadFile = File(...), filter_statuses: st
                     pass
                 has_video = any((a.get("filename", "") or "").lower().endswith(_VIDEO_SUFFIXES) for a in attachments)
                 tt, source = "", ""
-                if has_video:
+                # 优先采用 Jira「问题发生时间」字段（人工填写）：有值直接采用，跳过常规提取
+                field_tt = _jc.extract_problem_time_field(issue)
+                if field_tt:
+                    tt, source = field_tt, "JIRA字段"
+                if not tt and has_video:
                     tt = _diag_extract_time_from_video_simple(issue)
                     if tt:
                         source = "视频拼接"
