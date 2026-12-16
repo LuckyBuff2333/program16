@@ -5808,7 +5808,14 @@ def _ocr_top_right_clock(frame) -> str:
 
 def _extract_time_from_archive_video(issue: dict, attachments: list, headers: dict,
                                      timeout: int, bugid: str = "") -> str:
-    """压缩包第一层有视频时：解出视频 OCR，再用包内 main 文件名日期匹配。"""
+    """压缩包第一层有视频时：解出视频 OCR，再用包内 main 分卷时间做命中校验。
+
+    时间来源优先级：包内 main 分卷时间是唯一权威来源；压缩包/附件名上的时间
+    优先级最低，仅在 main 匹配不上时也不作为兜底（匹配不到就不用）。
+    - 视频 OCR 只读到时分：与 main 分卷时分比对（容差 120 秒），命中后用命中分卷日期补全
+    - 视频 OCR 读到完整日期时间：与 main 分卷做完整 datetime 比对，不命中则舍弃
+    - 包内无 main 分卷：无法校验，仅时分无法补全日期，返回空
+    """
     # 优先采用 Jira「问题发生时间」字段（人工填写）：有值直接采用，跳过常规提取
     field_tt = jira_client.extract_problem_time_field(issue)
     if field_tt:
@@ -5834,6 +5841,13 @@ def _extract_time_from_archive_video(issue: dict, attachments: list, headers: di
                     if not videos:
                         continue
                     video_path = zf.extract(videos[0], tmp)
+                    # 包内 main 分卷时间：唯一权威日期来源（必须用 main 专用解析器，
+                    # 通用解析器会误取路径前缀里的压缩包名时间）
+                    main_times = []
+                    for n in mains:
+                        p = _diag_parse_main_time(os.path.basename(n))
+                        if p:
+                            main_times.append(p)
                     frames = _extract_video_frames_gpu(video_path, positions=[0, 1, 2, 8, 9, 10, 15])
                     full_dt = None
                     only_hm = None
@@ -5849,19 +5863,32 @@ def _extract_time_from_archive_video(issue: dict, attachments: list, headers: di
                         m = re.search(r"(\d{1,2}):(\d{2})", txt)
                         if m and only_hm is None:
                             only_hm = (int(m.group(1)), int(m.group(2)))
+                    # 完整日期时间：与 main 分卷做完整 datetime 比对，不命中即舍弃
                     if full_dt:
-                        return full_dt.strftime("%Y-%m-%d %H:%M:%S")
+                        _fs = full_dt.strftime("%Y-%m-%d %H:%M:%S")
+                        if not main_times:
+                            return _fs
+                        _ts, _diff, _dt = _match_best_candidate([_fs], main_times)
+                        if _ts:
+                            logger.info("压缩包视频完整时间命中 main 分卷(%s)：%s（相差 %.0f 秒）",
+                                        bugid, _ts, _diff or 0)
+                            return _ts
+                        logger.info("压缩包视频完整时间 %s 未命中 main 分卷，舍弃(%s)", _fs, bugid)
+                        return ""
+                    # 仅有时分：与 main 分卷时分比对，命中后用命中分卷的日期补全
                     if only_hm:
-                        main_times = []
-                        for n in mains:
-                            p = _diag_parse_entry_time(n)
-                            if p:
-                                main_times.append(p[1])
-                        if main_times:
-                            _h, _m = only_hm
-                            _best = min(main_times, key=lambda d: (
-                                abs(d.hour * 60 + d.minute - (_h * 60 + _m)), -d.timestamp()))
-                            return _best.replace(hour=_h, minute=_m, second=0).strftime("%Y-%m-%d %H:%M:%S")
+                        _h, _m = only_hm
+                        _ts, _diff, _dt = _match_best_candidate(
+                            ["%02d:%02d" % (_h, _m)], main_times)
+                        if _ts and _dt:
+                            _out = _complete_time_with_ref(_ts, _dt)
+                            logger.info("压缩包视频时分 %02d:%02d 命中 main 分卷(%s)：%s → %s（相差 %.0f 秒）",
+                                        _h, _m, bugid, _dt.strftime("%Y-%m-%d %H:%M:%S"),
+                                        _out, _diff or 0)
+                            return _out
+                        logger.info("压缩包视频时分 %02d:%02d 未命中 main 分卷，舍弃(%s)",
+                                    _h, _m, bugid)
+                        return ""
         except Exception as e:
             logger.warning("压缩包内视频提取(%s)失败: %s", bugid, e)
             continue
