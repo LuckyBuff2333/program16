@@ -59,31 +59,10 @@
                 <span style="font-weight:600;color:#409eff">{{ row.key }}</span>
               </template>
             </el-table-column>
-            <el-table-column prop="summary" label="概要" min-width="320" show-overflow-tooltip>
-              <template #default="{ row }"><span>{{ row.summary }}</span></template>
-            </el-table-column>
-            <el-table-column prop="status" label="状态" width="110" sortable>
+            <el-table-column prop="created" label="创建日期" width="140" sortable></el-table-column>
+            <el-table-column prop="status" label="状态" width="120" sortable>
               <template #default="{ row }">
                 <el-tag size="small" :type="statusType(row.status)">{{ row.status }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column prop="created" label="创建日期" width="120" sortable></el-table-column>
-            <el-table-column prop="has_cloud_cache" label="云端缓存" width="90" align="center" sortable>
-              <template #default="{ row }">
-                <el-tag v-if="cacheLoaded" :type="row.has_cloud_cache ? 'success' : 'info'" size="small">{{ row.has_cloud_cache ? '有' : '无' }}</el-tag>
-                <span v-else style="color:#c0c4cc">—</span>
-              </template>
-            </el-table-column>
-            <el-table-column prop="has_ai_preliminary" label="AI初步" width="80" align="center" sortable>
-              <template #default="{ row }">
-                <el-tag :type="row.has_ai_preliminary ? 'success' : 'info'" size="small">{{ row.has_ai_preliminary ? '有' : '无' }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column prop="root_cause" label="根本原因" min-width="320" show-overflow-tooltip>
-              <template #default="{ row }">
-                <span :style="{ color: row.root_cause && row.root_cause !== '（未填写）' ? '#67c23a' : '#c0c4cc' }">
-                  {{ row.root_cause }}
-                </span>
               </template>
             </el-table-column>
           </el-table>
