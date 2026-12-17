@@ -72,6 +72,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/config/batch_env": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Batch Env
+         * @description 读取批量执行的测试环境设置（持久化在 config.yaml 的 batch_env 段）
+         */
+        get: operations["get_batch_env_api_config_batch_env_get"];
+        put?: never;
+        /**
+         * Save Batch Env
+         * @description 保存批量执行的测试环境设置（目前只有软件版本）
+         *
+         *     写入 config.yaml 的 batch_env 段，页面下次打开自动读取，不必每次执行都手填。
+         */
+        post: operations["save_batch_env_api_config_batch_env_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/overview": {
         parameters: {
             query?: never;
@@ -103,8 +129,8 @@ export interface paths {
          * Download App Log
          * @description 代理下载远程服务器 app.log（流式落盘 + 体积上限），source=pc|online
          *
-         *     原先用 client.get() 把整个日志读进内存，几 GB 的日志会直接把进程打满；
-         *     现在改为流式写临时文件，成功后再原子替换，超限即中止并清理半成品。
+         *     下游已支持按日期范围取日志：start_date/end_date（YYYY-MM-DD，可选，缺省=当天），
+         *     多天按日期升序拼接；本代理透传日期参数，并回传 X-Log-Files 实际命中文件清单。
          */
         get: operations["download_app_log_api_applog_download_get"];
         put?: never;
@@ -684,7 +710,7 @@ export interface paths {
         };
         /**
          * Dashboard Task Overview
-         * @description 任务总览：5 维度统计（执行总数/成功/分析中/待排查/待重试）
+         * @description 任务总览：5 维度统计（执行总数/成功/分析中/待办/待重试）
          */
         get: operations["dashboard_task_overview_api_dashboard_task_overview_get"];
         put?: never;
@@ -906,9 +932,29 @@ export interface paths {
         put?: never;
         /**
          * Batch Read Trigger Times
-         * @description 批量读取指定 jira 号的当前触发时间
+         * @description 批量读取指定 jira 号的当前触发时间，少量用 filter 搜索，批量用全量缓存
          */
         post: operations["batch_read_trigger_times_api_trigger_time_batch_read_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trigger_time/error_mappings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Query Trigger Error Mappings
+         * @description 按需查询数据沉淀中每个 Jira 的最新错误映射（时间修改勾选后使用）
+         */
+        post: operations["query_trigger_error_mappings_api_trigger_time_error_mappings_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -946,9 +992,29 @@ export interface paths {
         put?: never;
         /**
          * Batch Update Trigger Time
-         * @description 批量应用修正时间
+         * @description 批量应用修正时间，支持空时间删除云端记录（仅限时间批量提取面板）
          */
         post: operations["batch_update_trigger_time_api_trigger_time_batch_update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trigger_time/writeback_vcs_bug": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Writeback Vcs Bug
+         * @description 将问题发生时间写回 VCS BUG 多维表格（按 jira号 匹配记录并更新，支持空时间清空）
+         */
+        post: operations["writeback_vcs_bug_api_trigger_time_writeback_vcs_bug_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1171,9 +1237,79 @@ export interface paths {
          * Compare Extract Time
          * @description 表格时间对比提取：上传 Excel/CSV，提取触发时间并与表格中的时间对比（SSE 流式）
          *
+         *     支持自动识别列：Jira号、问题描述、发生时间、完成状态
+         *     filter_statuses: 逗号分隔的状态筛选，为空则全部处理
          *     不写入云端，仅保存本地 CSV。
          */
         post: operations["compare_extract_time_api_trigger_compare_extract_time_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trigger/link_tables": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Link Tables */
+        post: operations["link_tables_api_trigger_link_tables_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trigger/link_compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Link Compare */
+        post: operations["link_compare_api_trigger_link_compare_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trigger/link_writeback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Link Writeback */
+        post: operations["link_writeback_api_trigger_link_writeback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trigger/link_to_trigger": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Link To Trigger */
+        post: operations["link_to_trigger_api_trigger_link_to_trigger_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1274,6 +1410,26 @@ export interface paths {
          * @description 调试用：尝试所有认证方式读取指定群聊的消息
          */
         post: operations["test_feishu_msg_debug_api_test_feishu_msg_debug_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/troubleshoot/boot_id": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Troubleshoot Boot Id
+         * @description 返回当前服务进程的启动标识（前端批量诊断开始时获取）
+         */
+        get: operations["troubleshoot_boot_id_api_troubleshoot_boot_id_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1544,6 +1700,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/test/batch_ai_single": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Batch Ai Single
+         * @description 动态队列：提交单条 Jira 到 AI 分析接口。
+         */
+        post: operations["batch_ai_single_api_test_batch_ai_single_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/batch_done_status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Batch Done Status
+         * @description 动态等待：检查上一批 Jira 是否已写入数据沉淀。
+         */
+        post: operations["batch_done_status_api_test_batch_done_status_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/test/ai_analyze": {
         parameters: {
             query?: never;
@@ -1647,6 +1843,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/test/bitable_vcs_query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Test Bitable Vcs Query
+         * @description 表格查询：从 VCS BUG 多维表格按创建日期范围查询记录
+         *
+         *     查询策略：
+         *     1. 有日期范围 → search API（ExactDate 过滤，20s 快速超时）
+         *     2. search 失败 → 全量拉取 + Python 侧日期筛选（55s 超时）
+         *     3. 无日期范围 → 全量拉取（55s 超时）
+         *     整体受 90s asyncio.wait_for 保护（20+55=75s < 90s），防止无限挂起。
+         */
+        post: operations["test_bitable_vcs_query_api_test_bitable_vcs_query_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/vcs_problem_time_query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Vcs Problem Time Query
+         * @description 按 Jira 号从 VCS BUG 表筛选查询问题发生时间字段
+         *
+         *     使用 search 接口结构化过滤（内部按 50 个条件分批并发），返回 {jira号: 问题发生时间} 映射。
+         */
+        post: operations["vcs_problem_time_query_api_test_vcs_problem_time_query_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/test/batch_ai_extract_times/stop": {
         parameters: {
             query?: never;
@@ -1661,6 +1905,28 @@ export interface paths {
          * @description 触发批量提取停止信号（优雅停止：当前条目完成后停止后续）
          */
         post: operations["stop_batch_ai_extract_times_api_test_batch_ai_extract_times_stop_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/filter_ai_preliminary_jiras": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Filter Ai Preliminary Jiras
+         * @description 用 Jira REST API 查询自定义字段 customfield_13714（AI 初步分析结果）。
+         *
+         *     返回已填写 AI 初步分析结果的 Jira 号，供前端单条执行过滤。
+         */
+        post: operations["filter_ai_preliminary_jiras_api_test_filter_ai_preliminary_jiras_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1701,6 +1967,28 @@ export interface paths {
          * @description 步骤2：批量提取所有候选的触发时间，SSE 实时推送进度
          */
         post: operations["test_batch_ai_extract_times_api_test_batch_ai_extract_times_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/video_ocr_stats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Video Ocr Stats
+         * @description 视频 OCR 统计（进程内累计）：整帧/ROI/跳帧/投票命中 + 各 ROI 区域命中计数
+         *
+         *     用于观察几天真实数据后，判断 ROI 兆底是否值得保留、哪些区域产出最多。
+         */
+        get: operations["video_ocr_stats_api_test_video_ocr_stats_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1943,7 +2231,7 @@ export interface paths {
          *     本端点不写多维表格：只把每条待写字段（write_fields）通过 SSE 推给页面，
          *     真正写入由用户确认后调用 POST /api/test/confidence_batch_commit 完成。
          *
-         *     :param after_time: 可选时间筛选，仅处理分析完成时间在此时间之后的记录
+         *     :param after_time: 可选时间筛选，仅处理分析开始时间在此时间之后的记录
          *     :param jira_ids: 可选 Jira 号列表（逗号分隔），指定时仅处理这些记录，忽略 after_time 和 only_empty
          */
         get: operations["test_confidence_batch_write_api_test_confidence_batch_write_get"];
@@ -2049,6 +2337,26 @@ export interface paths {
          * @description 读取批量执行 CSV 的 Jira 号，聚合多维表格分析数据（分析结果/触发来源/置信度/rootcause 等）
          */
         post: operations["test_prod_csv_bitable_api_test_prod_csv_bitable_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/prod_batch_run/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stop Prod Batch Run
+         * @description 功能测试「批量执行」停止：当前正在提取的 Jira 完成并写云端后，取消后续提取/执行队列
+         */
+        post: operations["stop_prod_batch_run_api_test_prod_batch_run_stop_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2355,6 +2663,108 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/test/regression_form_query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Regression Form Query
+         * @description 表单查找回归 Step1：按创建日期查询 VCS BUG 多维表格，附带云端触发时间缓存状态
+         *
+         *     filter_problem_time=True 时额外查询问题发生时间字段，并只返回有值的记录。
+         */
+        post: operations["regression_form_query_api_test_regression_form_query_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/regression_form_extract": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Regression Form Extract
+         * @description 表单查找回归 Step2：对无缓存的记录提取触发时间（SSE 流式）
+         */
+        post: operations["regression_form_extract_api_test_regression_form_extract_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/regression_form_run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Regression Form Run
+         * @description 表单查找回归 Step3：批量执行有触发时间的记录（仅线上，无视去重，SSE 流式）
+         */
+        post: operations["regression_form_run_api_test_regression_form_run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/regression_date_load": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Regression Date Load
+         * @description 按分析开始时间加载线上失败记录，按日期+人工审核原因分组
+         */
+        post: operations["regression_date_load_api_test_regression_date_load_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/regression_filter_ai": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Regression Filter Ai
+         * @description 批量检查 Jira 号是否有 AI 初步分析结果（customfield_13714）
+         */
+        post: operations["regression_filter_ai_api_test_regression_filter_ai_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/test/ab_experiment": {
         parameters: {
             query?: never;
@@ -2624,6 +3034,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/test/form_exec/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stop Form Exec
+         * @description 表单执行停止：当前正在提取的 Jira 完成并写云端后，取消后续提取/执行队列
+         */
+        post: operations["stop_form_exec_api_test_form_exec_stop_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/test/form_exec": {
         parameters: {
             query?: never;
@@ -2686,6 +3116,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/test/adp_trace_report": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Adp Trace Report File
+         * @description 读取 traceid 排查报告（由 log-review-pan-scan 技能生成）
+         */
+        get: operations["adp_trace_report_file_api_test_adp_trace_report_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/test/adp_batch": {
         parameters: {
             query?: never;
@@ -2726,6 +3176,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/test/adp_tables": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Adp Tables
+         * @description 列出 ADP 多维表格 base 下的所有数据表（供表格查找下拉选择）
+         */
+        get: operations["adp_tables_api_test_adp_tables_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/test/adp_lookup": {
         parameters: {
             query?: never;
@@ -2737,11 +3207,31 @@ export interface paths {
         put?: never;
         /**
          * Test Adp Lookup
-         * @description ADP 按 Jira 号查找：多维表格读记录 → 补全字段 → 2个并发执行 → 失败重试一次 → 写回
+         * @description ADP 按 Jira 号查找：多维表格读记录 → 补全字段 → 2 个并发动态补位 → 失败自动归因 → 统一批量写回
          *     mode=manual: 使用传入的 bugids
          *     mode=auto:   自动从多维表格中查找无报告记录，按顺序取前 limit 条执行
          */
         post: operations["test_adp_lookup_api_test_adp_lookup_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/batch_ai_run/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stop Batch Ai Run
+         * @description 立即停止功能测试批量执行。
+         */
+        post: operations["stop_batch_ai_run_api_test_batch_ai_run_stop_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2762,6 +3252,640 @@ export interface paths {
          * @description 停止 ADP 表格查找执行
          */
         post: operations["stop_adp_lookup_api_test_adp_lookup_stop_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/data_cleanup_preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Data Cleanup Preview
+         * @description 数据沉淀清理预览：按分析开始时间/来源，找失败后又有成功的 Jira 失败记录。
+         */
+        post: operations["data_cleanup_preview_api_test_data_cleanup_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/data_cleanup_delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Data Cleanup Delete
+         * @description 删除选中的数据沉淀失败记录（前端已确认）。
+         */
+        post: operations["data_cleanup_delete_api_test_data_cleanup_delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/data_multi_errors_query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Data Multi Errors Query
+         * @description 查询同 Jira 多次报错记录，按 Jira+来源+错误分类归类，返回全部明细供前端展示。
+         */
+        post: operations["data_multi_errors_query_api_test_data_multi_errors_query_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/data_multi_errors_copy_review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Data Multi Errors Copy Review
+         * @description 将最新的人工审核结果写入指定记录。
+         */
+        post: operations["data_multi_errors_copy_review_api_test_data_multi_errors_copy_review_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/test/data_multi_errors_delete_old": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Data Multi Errors Delete Old
+         * @description 删除同 Jira 旧报错记录，仅保留最新一条。
+         */
+        post: operations["data_multi_errors_delete_old_api_test_data_multi_errors_delete_old_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Load Obs Config
+         * @description 读取已保存的 COS 凭据（脱敏返回，不返回明文 SecretKey）
+         */
+        get: operations["load_obs_config_api_v1_observability_config_get"];
+        put?: never;
+        /**
+         * Save Obs Config
+         * @description 保存 COS 凭据（XOR + base64 加密落盘，不明文存储）
+         */
+        post: operations["save_obs_config_api_v1_observability_config_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload Obs File
+         * @description 文件上传 + SHA-256 去重审计
+         *
+         *     流程：计算哈希 → 去重校验 → 保存文件 → 落库审计
+         */
+        post: operations["upload_obs_file_api_v1_observability_upload_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/upload-audits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Upload Audits
+         * @description 分页查询上传审计记录（按时间倒序）
+         */
+        get: operations["get_upload_audits_api_v1_observability_upload_audits_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/cases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Cases V1
+         * @description 分页查询 Case 列表（v1 接口）
+         *
+         *     - vcu_number: 支持模糊查询（LIKE %keyword%）
+         *     - status: 统一筛选 case_status 或 backflow_status
+         *     - task_type: 筛选 trigger_source（如 jira_analyze / parseFullTicket）
+         *     - 按 finish_time 倒序排列
+         *     - 返回 {"list": [...], "total": int}
+         */
+        get: operations["get_cases_v1_api_v1_observability_cases_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/cases/{case_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Case Detail V1
+         * @description 获取 Case 完整详情（v1 接口，字段名与前端对齐）
+         *
+         *     包含 decision_chain / hypothesis_table 的 JSON 反序列化，
+         *     确保前端拿到的是对象/数组而非字符串。
+         *
+         *     auto_fetch=true 时，若 decision_chain 为空则自动获取报告并解析。
+         */
+        get: operations["get_case_detail_v1_api_v1_observability_cases__case_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/cases/{case_id}/fetch_report": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fetch Report For Case
+         * @description 手动触发：获取 AI 分析报告并强解析 decision_chain / hypothesis_table
+         *
+         *     三级回退获取报告原文 → parse_raw_report_to_json 正则强解析 → 落库
+         *     容错：所有网络/解析失败只记录日志，不影响服务稳定性。
+         */
+        post: operations["fetch_report_for_case_api_v1_observability_cases__case_id__fetch_report_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/case_stats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Case Stats
+         * @description 获取 Case 统计数据（供台账概览卡片使用）
+         *
+         *     返回：
+         *     - total: 总用例数
+         *     - analyzed: 已分析数
+         *     - failed: 分析失败数
+         *     - pending: 待分析数
+         *     - avg_confidence: 平均置信度
+         *     - avg_duration: 平均耗时
+         */
+        get: operations["get_case_stats_api_v1_observability_case_stats_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/cases/{case_id}/report_download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download Case Report
+         * @description 下载 Case 报告原始 MD 文件
+         *
+         *     查找顺序：case_reports/ → docs/（兼容旧路径）
+         */
+        get: operations["download_case_report_api_v1_observability_cases__case_id__report_download_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/sync_feishu": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sync From Feishu
+         * @description 手动触发：从飞书多维表格拉取最新数据并同步到 case_info
+         *
+         *     优先使用飞书 API 直接拉取线上数据，失败则回退到本地 CSV/TSV 文件。
+         */
+        post: operations["sync_from_feishu_api_v1_observability_sync_feishu_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/batch_fetch_reports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Batch Fetch Reports
+         * @description 批量拉取 AI 分析报告并填充 Case 详情
+         *
+         *     source: pc=只拉取parseFullTicket, online=只拉取jira_analyze, 空=全部
+         *     优化：缓存文档集合 + 缓存链接映射 + 10线程并行下载 + 5线程并行解析
+         */
+        post: operations["batch_fetch_reports_api_v1_observability_batch_fetch_reports_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/obs/cases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Cases
+         * @description 分页查询 Case 列表，支持筛选
+         */
+        get: operations["get_cases_api_obs_cases_get"];
+        put?: never;
+        /**
+         * Upsert Case
+         * @description 创建或更新 Case（按 case_id 去重）
+         */
+        post: operations["upsert_case_api_obs_cases_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/obs/cases/{case_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Case Detail
+         * @description 获取 Case 完整详情（含 decision_chain / hypothesis_table）
+         */
+        get: operations["get_case_detail_api_obs_cases__case_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Case
+         * @description 软删除指定 Case
+         */
+        delete: operations["delete_case_api_obs_cases__case_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/obs/audits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Audits
+         * @description 获取最近上传审计记录
+         */
+        get: operations["get_audits_api_obs_audits_get"];
+        put?: never;
+        /**
+         * Create Audit
+         * @description 创建上传审计记录
+         */
+        post: operations["create_audit_api_obs_audits_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/obs/audits/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check Hash
+         * @description 检查文件哈希是否已存在（去重）
+         */
+        post: operations["check_hash_api_obs_audits_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/cases/{case_id}/retest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Trigger Retest V1
+         * @description 触发一键复测（后台线程执行，立即返回 task_id）
+         *
+         *     复用项目既有模式：threading.Thread(daemon=True) + 状态字典轮询。
+         *     Worker 内部调用 diana_client._llm_chat() 进行 AI 分析。
+         */
+        post: operations["trigger_retest_v1_api_v1_observability_cases__case_id__retest_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/tasks/{task_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Task Status
+         * @description 查询复测任务进度（供前端轮询）
+         *
+         *     返回字段：status(pending/processing/success/failed), progress(0-100), message
+         */
+        get: operations["get_task_status_api_v1_observability_tasks__task_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/obs/retest/{case_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Trigger Retest
+         * @description 触发一键复测（兼容旧路径，内部复用 v1 任务机制）
+         */
+        post: operations["trigger_retest_api_obs_retest__case_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/obs/retest/{case_id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Retest Status
+         * @description 轮询复测任务状态（兼容旧路径）
+         */
+        get: operations["get_retest_status_api_obs_retest__case_id__status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/cases/{case_id}/diagnose": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Trigger Diagnose
+         * @description 触发诊断管线（后台线程执行完整诊断 Steps 0-9）
+         */
+        post: operations["trigger_diagnose_api_v1_observability_cases__case_id__diagnose_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/cases/{case_id}/diagnose/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Diagnose Status
+         * @description 查询诊断状态：返回该 case 最新的诊断任务状态
+         */
+        get: operations["get_diagnose_status_api_v1_observability_cases__case_id__diagnose_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/observability/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sync Cases
+         * @description 从 docs/ 目录扫描 CSV 文件，增量同步到 Case 数据库
+         *
+         *     返回 {"total": int, "inserted": int, "skipped": int}
+         */
+        post: operations["sync_cases_api_v1_observability_sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Jobs
+         * @description 列出最近的后台作业（跑批任务的 id/状态/进度），新→旧
+         */
+        get: operations["list_jobs_api_jobs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Job
+         * @description 查询单个作业的状态与进度
+         */
+        get: operations["get_job_api_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/jobs/{job_id}/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stop Job
+         * @description 请求停止某个作业（只置位它自己的停止事件，不影响其它作业）
+         */
+        post: operations["stop_job_api_jobs__job_id__stop_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2829,6 +3953,20 @@ export interface components {
              * @description 业务数据
              */
             data?: unknown | null;
+        };
+        /** AuditCreateRequest */
+        AuditCreateRequest: {
+            /** Doc Id */
+            doc_id?: string | null;
+            /** File Name */
+            file_name?: string | null;
+            /** Cos Hash */
+            cos_hash?: string | null;
+            /**
+             * Upload Status
+             * @default success
+             */
+            upload_status: string;
         };
         /**
          * AuditRequest
@@ -2901,6 +4039,11 @@ export interface components {
         Body_compare_extract_time_api_trigger_compare_extract_time_post: {
             /** File */
             file: string;
+            /**
+             * Filter Statuses
+             * @default
+             */
+            filter_statuses: string;
         };
         /** Body_form_upload_api_test_form_upload_post */
         Body_form_upload_api_test_form_upload_post: {
@@ -2912,6 +4055,20 @@ export interface components {
             /** File */
             file?: string;
         };
+        /** Body_upload_obs_file_api_v1_observability_upload_post */
+        Body_upload_obs_file_api_v1_observability_upload_post: {
+            /**
+             * File
+             * @description Case 档案文件
+             */
+            file: string;
+            /**
+             * Target Kb
+             * @description 目标知识库名称
+             * @default
+             */
+            target_kb: string;
+        };
         /**
          * BugidListRequest
          * @description Jira 号列表请求
@@ -2922,6 +4079,18 @@ export interface components {
              * @description Jira 编号列表
              */
             bugids?: string[];
+            /**
+             * Cache Only
+             * @description 仅读取云端已有时间，不访问 Jira 补提取
+             * @default false
+             */
+            cache_only: boolean;
+            /**
+             * Include Error Mapping
+             * @description 是否查询数据沉淀最新错误映射
+             * @default false
+             */
+            include_error_mapping: boolean;
         };
         /**
          * BugidRequest
@@ -2987,6 +4156,39 @@ export interface components {
              */
             bugids?: string[];
         };
+        /** CaseUpsertRequest */
+        CaseUpsertRequest: {
+            /**
+             * Case Id
+             * @description Case 唯一标识
+             */
+            case_id: string;
+            /** Vcu Number */
+            vcu_number?: string | null;
+            /** Finish Time */
+            finish_time?: string | null;
+            /** Duration */
+            duration?: string | null;
+            /** Conf */
+            conf?: number | null;
+            /**
+             * Converged
+             * @default false
+             */
+            converged: boolean | null;
+            /** Case Status */
+            case_status?: string | null;
+            /** Backflow Status */
+            backflow_status?: string | null;
+            /** Problem Desc */
+            problem_desc?: string | null;
+            /** Root Cause Summary */
+            root_cause_summary?: string | null;
+            /** Decision Chain */
+            decision_chain?: unknown[] | null;
+            /** Hypothesis Table */
+            hypothesis_table?: unknown[] | null;
+        };
         /**
          * ClassifyDocsRequest
          * @description 评论分析文档分类
@@ -2997,6 +4199,19 @@ export interface components {
              * @description 日期 YYYY-MM-DD，默认今天
              */
             date?: string | null;
+        };
+        /** ConfigSaveRequest */
+        ConfigSaveRequest: {
+            /**
+             * Secret Id
+             * @description COS SecretId
+             */
+            secret_id: string;
+            /**
+             * Secret Key
+             * @description COS SecretKey
+             */
+            secret_key: string;
         };
         /**
          * DiagnoseRequest
@@ -3014,6 +4229,18 @@ export interface components {
              * @default
              */
             err_msg: string;
+            /**
+             * Error Class
+             * @description 错误分类（优先于错误信息）
+             * @default
+             */
+            error_class: string;
+            /**
+             * Error Type
+             * @description 错误类型（ErrorType 枚举，最高优先级）
+             * @default
+             */
+            error_type: string;
             /**
              * Problem Time
              * @description 问题发生时间
@@ -3038,6 +4265,18 @@ export interface components {
              * @default false
              */
             skip_video_cache: boolean;
+            /**
+             * Boot Id
+             * @description 服务启动标识；服务重启后旧批量任务自动失效
+             * @default
+             */
+            boot_id: string;
+            /**
+             * Human Review
+             * @description 人工审核结果
+             * @default
+             */
+            human_review: string;
         };
         /**
          * DirectQueryRequest
@@ -3096,6 +4335,14 @@ export interface components {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /** HashCheckRequest */
+        HashCheckRequest: {
+            /**
+             * Cos Hash
+             * @description 文件内容 SHA256 哈希值
+             */
+            cos_hash: string;
+        };
         /**
          * ReExtractScanRequest
          * @description 重新提取扫描
@@ -3143,6 +4390,12 @@ export interface components {
              * @default false
              */
             no_manual_review: boolean;
+            /**
+             * Exclude Same Source Success
+             * @description 过滤同 Jira 同来源已有成功记录
+             * @default false
+             */
+            exclude_same_source_success: boolean;
         };
         /**
          * ReviewItem
@@ -3376,6 +4629,46 @@ export interface operations {
             };
         };
     };
+    get_batch_env_api_config_batch_env_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
+    save_batch_env_api_config_batch_env_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
     overview_api_overview_get: {
         parameters: {
             query?: never;
@@ -3400,6 +4693,8 @@ export interface operations {
         parameters: {
             query?: {
                 source?: string;
+                start_date?: string;
+                end_date?: string;
             };
             header?: never;
             path?: never;
@@ -4209,6 +5504,8 @@ export interface operations {
             query?: {
                 /** @description 日期 YYYY-MM-DD，默认今天 */
                 date?: string;
+                /** @description 强制刷新（忽略缓存） */
+                force?: boolean;
             };
             header?: never;
             path?: never;
@@ -4564,6 +5861,8 @@ export interface operations {
                 batch_name?: string;
                 /** @description 创建时间 */
                 batch_created?: string;
+                /** @description 过滤同 Jira 同来源已有成功记录 */
+                exclude_same_source_success?: boolean;
             };
             header?: never;
             path?: never;
@@ -4624,6 +5923,39 @@ export interface operations {
             };
         };
     };
+    query_trigger_error_mappings_api_trigger_time_error_mappings_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BugidListRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     update_trigger_time_api_trigger_time_update_post: {
         parameters: {
             query?: never;
@@ -4658,6 +5990,39 @@ export interface operations {
         };
     };
     batch_update_trigger_time_api_trigger_time_batch_update_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    writeback_vcs_bug_api_trigger_time_writeback_vcs_bug_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -4975,6 +6340,86 @@ export interface operations {
             };
         };
     };
+    link_tables_api_trigger_link_tables_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    link_compare_api_trigger_link_compare_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    link_writeback_api_trigger_link_writeback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    link_to_trigger_api_trigger_link_to_trigger_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
     list_docs_files_api_docs_files_get: {
         parameters: {
             query?: never;
@@ -5071,6 +6516,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    troubleshoot_boot_id_api_troubleshoot_boot_id_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
                 };
             };
         };
@@ -5529,6 +6994,46 @@ export interface operations {
             };
         };
     };
+    batch_ai_single_api_test_batch_ai_single_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
+    batch_done_status_api_test_batch_done_status_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
     test_ai_analyze_api_test_ai_analyze_post: {
         parameters: {
             query?: never;
@@ -5629,7 +7134,67 @@ export interface operations {
             };
         };
     };
+    test_bitable_vcs_query_api_test_bitable_vcs_query_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
+    vcs_problem_time_query_api_test_vcs_problem_time_query_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
     stop_batch_ai_extract_times_api_test_batch_ai_extract_times_stop_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
+    filter_ai_preliminary_jiras_api_test_filter_ai_preliminary_jiras_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -5670,6 +7235,26 @@ export interface operations {
         };
     };
     test_batch_ai_extract_times_api_test_batch_ai_extract_times_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
+    video_ocr_stats_api_test_video_ocr_stats_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -6042,6 +7627,26 @@ export interface operations {
             };
         };
     };
+    stop_prod_batch_run_api_test_prod_batch_run_stop_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
     test_prod_batch_run_api_test_prod_batch_run_post: {
         parameters: {
             query?: never;
@@ -6366,6 +7971,106 @@ export interface operations {
             };
         };
     };
+    regression_form_query_api_test_regression_form_query_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
+    regression_form_extract_api_test_regression_form_extract_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    regression_form_run_api_test_regression_form_run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    regression_date_load_api_test_regression_date_load_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
+    regression_filter_ai_api_test_regression_filter_ai_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
     ab_experiment_api_test_ab_experiment_post: {
         parameters: {
             query?: never;
@@ -6678,6 +8383,26 @@ export interface operations {
             };
         };
     };
+    stop_form_exec_api_test_form_exec_stop_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
     form_exec_api_test_form_exec_post: {
         parameters: {
             query?: never;
@@ -6749,6 +8474,37 @@ export interface operations {
             };
         };
     };
+    adp_trace_report_file_api_test_adp_trace_report_get: {
+        parameters: {
+            query?: {
+                jira_key?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     test_adp_batch_api_test_adp_batch_post: {
         parameters: {
             query?: never;
@@ -6789,7 +8545,47 @@ export interface operations {
             };
         };
     };
+    adp_tables_api_test_adp_tables_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
     test_adp_lookup_api_test_adp_lookup_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    stop_batch_ai_run_api_test_batch_ai_run_stop_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -6825,6 +8621,952 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    data_cleanup_preview_api_test_data_cleanup_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    data_cleanup_delete_api_test_data_cleanup_delete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    data_multi_errors_query_api_test_data_multi_errors_query_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    data_multi_errors_copy_review_api_test_data_multi_errors_copy_review_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    data_multi_errors_delete_old_api_test_data_multi_errors_delete_old_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    load_obs_config_api_v1_observability_config_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
+    save_obs_config_api_v1_observability_config_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfigSaveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_obs_file_api_v1_observability_upload_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_obs_file_api_v1_observability_upload_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_upload_audits_api_v1_observability_upload_audits_get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_cases_v1_api_v1_observability_cases_get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+                vcu_number?: string;
+                status?: string;
+                task_type?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_case_detail_v1_api_v1_observability_cases__case_id__get: {
+        parameters: {
+            query?: {
+                auto_fetch?: boolean;
+            };
+            header?: never;
+            path: {
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fetch_report_for_case_api_v1_observability_cases__case_id__fetch_report_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_case_stats_api_v1_observability_case_stats_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
+    download_case_report_api_v1_observability_cases__case_id__report_download_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sync_from_feishu_api_v1_observability_sync_feishu_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
+    batch_fetch_reports_api_v1_observability_batch_fetch_reports_post: {
+        parameters: {
+            query?: {
+                limit?: number;
+                source?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_cases_api_obs_cases_get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+                vcu_number?: string;
+                case_status?: string;
+                backflow_status?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_case_api_obs_cases_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CaseUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_case_detail_api_obs_cases__case_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_case_api_obs_cases__case_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_audits_api_obs_audits_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_audit_api_obs_audits_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuditCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    check_hash_api_obs_audits_check_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HashCheckRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    trigger_retest_v1_api_v1_observability_cases__case_id__retest_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_task_status_api_v1_observability_tasks__task_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    trigger_retest_api_obs_retest__case_id__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_retest_status_api_obs_retest__case_id__status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    trigger_diagnose_api_v1_observability_cases__case_id__diagnose_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_diagnose_status_api_v1_observability_cases__case_id__diagnose_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sync_cases_api_v1_observability_sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+        };
+    };
+    list_jobs_api_jobs_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_job_api_jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    stop_job_api_jobs__job_id__stop_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

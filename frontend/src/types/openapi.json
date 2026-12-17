@@ -79,6 +79,42 @@
         }
       }
     },
+    "/api/config/batch_env": {
+      "get": {
+        "summary": "Get Batch Env",
+        "description": "读取批量执行的测试环境设置（持久化在 config.yaml 的 batch_env 段）",
+        "operationId": "get_batch_env_api_config_batch_env_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Save Batch Env",
+        "description": "保存批量执行的测试环境设置（目前只有软件版本）\n\n写入 config.yaml 的 batch_env 段，页面下次打开自动读取，不必每次执行都手填。",
+        "operationId": "save_batch_env_api_config_batch_env_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/overview": {
       "get": {
         "summary": "Overview",
@@ -101,7 +137,7 @@
     "/api/applog/download": {
       "get": {
         "summary": "Download App Log",
-        "description": "代理下载远程服务器 app.log（流式落盘 + 体积上限），source=pc|online\n\n原先用 client.get() 把整个日志读进内存，几 GB 的日志会直接把进程打满；\n现在改为流式写临时文件，成功后再原子替换，超限即中止并清理半成品。",
+        "description": "代理下载远程服务器 app.log（流式落盘 + 体积上限），source=pc|online\n\n下游已支持按日期范围取日志：start_date/end_date（YYYY-MM-DD，可选，缺省=当天），\n多天按日期升序拼接；本代理透传日期参数，并回传 X-Log-Files 实际命中文件清单。",
         "operationId": "download_app_log_api_applog_download_get",
         "parameters": [
           {
@@ -112,6 +148,26 @@
               "type": "string",
               "default": "pc",
               "title": "Source"
+            }
+          },
+          {
+            "name": "start_date",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Start Date"
+            }
+          },
+          {
+            "name": "end_date",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "End Date"
             }
           }
         ],
@@ -1083,6 +1139,18 @@
               "title": "Date"
             },
             "description": "日期 YYYY-MM-DD，默认今天"
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "强制刷新（忽略缓存）",
+              "default": false,
+              "title": "Force"
+            },
+            "description": "强制刷新（忽略缓存）"
           }
         ],
         "responses": {
@@ -1112,7 +1180,7 @@
     "/api/dashboard/task_overview": {
       "get": {
         "summary": "Dashboard Task Overview",
-        "description": "任务总览：5 维度统计（执行总数/成功/分析中/待排查/待重试）",
+        "description": "任务总览：5 维度统计（执行总数/成功/分析中/待办/待重试）",
         "operationId": "dashboard_task_overview_api_dashboard_task_overview_get",
         "parameters": [
           {
@@ -1602,6 +1670,18 @@
               "title": "Batch Created"
             },
             "description": "创建时间"
+          },
+          {
+            "name": "exclude_same_source_success",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "过滤同 Jira 同来源已有成功记录",
+              "default": false,
+              "title": "Exclude Same Source Success"
+            },
+            "description": "过滤同 Jira 同来源已有成功记录"
           }
         ],
         "responses": {
@@ -1631,7 +1711,7 @@
     "/api/trigger_time/batch_read": {
       "post": {
         "summary": "Batch Read Trigger Times",
-        "description": "批量读取指定 jira 号的当前触发时间",
+        "description": "批量读取指定 jira 号的当前触发时间，少量用 filter 搜索，批量用全量缓存",
         "operationId": "batch_read_trigger_times_api_trigger_time_batch_read_post",
         "requestBody": {
           "content": {
@@ -1651,6 +1731,43 @@
                 "schema": {
                   "$ref": "#/components/schemas/ApiResponse"
                 }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/trigger_time/error_mappings": {
+      "post": {
+        "summary": "Query Trigger Error Mappings",
+        "description": "按需查询数据沉淀中每个 Jira 的最新错误映射（时间修改勾选后使用）",
+        "operationId": "query_trigger_error_mappings_api_trigger_time_error_mappings_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BugidListRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           },
@@ -1709,8 +1826,47 @@
     "/api/trigger_time/batch_update": {
       "post": {
         "summary": "Batch Update Trigger Time",
-        "description": "批量应用修正时间",
+        "description": "批量应用修正时间，支持空时间删除云端记录（仅限时间批量提取面板）",
         "operationId": "batch_update_trigger_time_api_trigger_time_batch_update_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/trigger_time/writeback_vcs_bug": {
+      "post": {
+        "summary": "Writeback Vcs Bug",
+        "description": "将问题发生时间写回 VCS BUG 多维表格（按 jira号 匹配记录并更新，支持空时间清空）",
+        "operationId": "writeback_vcs_bug_api_trigger_time_writeback_vcs_bug_post",
         "requestBody": {
           "content": {
             "application/json": {
@@ -2014,7 +2170,7 @@
     "/api/trigger/compare_extract_time": {
       "post": {
         "summary": "Compare Extract Time",
-        "description": "表格时间对比提取：上传 Excel/CSV，提取触发时间并与表格中的时间对比（SSE 流式）\n\n不写入云端，仅保存本地 CSV。",
+        "description": "表格时间对比提取：上传 Excel/CSV，提取触发时间并与表格中的时间对比（SSE 流式）\n\n支持自动识别列：Jira号、问题描述、发生时间、完成状态\nfilter_statuses: 逗号分隔的状态筛选，为空则全部处理\n不写入云端，仅保存本地 CSV。",
         "operationId": "compare_extract_time_api_trigger_compare_extract_time_post",
         "requestBody": {
           "content": {
@@ -2042,6 +2198,70 @@
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
                 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/trigger/link_tables": {
+      "post": {
+        "summary": "Link Tables",
+        "operationId": "link_tables_api_trigger_link_tables_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/trigger/link_compare": {
+      "post": {
+        "summary": "Link Compare",
+        "operationId": "link_compare_api_trigger_link_compare_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/trigger/link_writeback": {
+      "post": {
+        "summary": "Link Writeback",
+        "operationId": "link_writeback_api_trigger_link_writeback_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/trigger/link_to_trigger": {
+      "post": {
+        "summary": "Link To Trigger",
+        "operationId": "link_to_trigger_api_trigger_link_to_trigger_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           }
@@ -2133,6 +2353,25 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/troubleshoot/boot_id": {
+      "get": {
+        "summary": "Troubleshoot Boot Id",
+        "description": "返回当前服务进程的启动标识（前端批量诊断开始时获取）",
+        "operationId": "troubleshoot_boot_id_api_troubleshoot_boot_id_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
               }
             }
           }
@@ -2666,6 +2905,44 @@
         }
       }
     },
+    "/api/test/batch_ai_single": {
+      "post": {
+        "summary": "Batch Ai Single",
+        "description": "动态队列：提交单条 Jira 到 AI 分析接口。",
+        "operationId": "batch_ai_single_api_test_batch_ai_single_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/batch_done_status": {
+      "post": {
+        "summary": "Batch Done Status",
+        "description": "动态等待：检查上一批 Jira 是否已写入数据沉淀。",
+        "operationId": "batch_done_status_api_test_batch_done_status_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/test/ai_analyze": {
       "post": {
         "summary": "Test Ai Analyze",
@@ -2761,11 +3038,68 @@
         }
       }
     },
+    "/api/test/bitable_vcs_query": {
+      "post": {
+        "summary": "Test Bitable Vcs Query",
+        "description": "表格查询：从 VCS BUG 多维表格按创建日期范围查询记录\n\n查询策略：\n1. 有日期范围 → search API（ExactDate 过滤，20s 快速超时）\n2. search 失败 → 全量拉取 + Python 侧日期筛选（55s 超时）\n3. 无日期范围 → 全量拉取（55s 超时）\n整体受 90s asyncio.wait_for 保护（20+55=75s < 90s），防止无限挂起。",
+        "operationId": "test_bitable_vcs_query_api_test_bitable_vcs_query_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/vcs_problem_time_query": {
+      "post": {
+        "summary": "Vcs Problem Time Query",
+        "description": "按 Jira 号从 VCS BUG 表筛选查询问题发生时间字段\n\n使用 search 接口结构化过滤（内部按 50 个条件分批并发），返回 {jira号: 问题发生时间} 映射。",
+        "operationId": "vcs_problem_time_query_api_test_vcs_problem_time_query_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/test/batch_ai_extract_times/stop": {
       "post": {
         "summary": "Stop Batch Ai Extract Times",
         "description": "触发批量提取停止信号（优雅停止：当前条目完成后停止后续）",
         "operationId": "stop_batch_ai_extract_times_api_test_batch_ai_extract_times_stop_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/filter_ai_preliminary_jiras": {
+      "post": {
+        "summary": "Filter Ai Preliminary Jiras",
+        "description": "用 Jira REST API 查询自定义字段 customfield_13714（AI 初步分析结果）。\n\n返回已填写 AI 初步分析结果的 Jira 号，供前端单条执行过滤。",
+        "operationId": "filter_ai_preliminary_jiras_api_test_filter_ai_preliminary_jiras_post",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -2804,6 +3138,25 @@
         "summary": "Test Batch Ai Extract Times",
         "description": "步骤2：批量提取所有候选的触发时间，SSE 实时推送进度",
         "operationId": "test_batch_ai_extract_times_api_test_batch_ai_extract_times_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/video_ocr_stats": {
+      "get": {
+        "summary": "Video Ocr Stats",
+        "description": "视频 OCR 统计（进程内累计）：整帧/ROI/跳帧/投票命中 + 各 ROI 区域命中计数\n\n用于观察几天真实数据后，判断 ROI 兆底是否值得保留、哪些区域产出最多。",
+        "operationId": "video_ocr_stats_api_test_video_ocr_stats_get",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -3028,7 +3381,7 @@
     "/api/test/confidence_batch_write": {
       "get": {
         "summary": "Test Confidence Batch Write",
-        "description": "置信度批量写入（**只读分析**）：计算 rootcause + AI问题分析根因，对比语义相似度得出置信度\n\n本端点不写多维表格：只把每条待写字段（write_fields）通过 SSE 推给页面，\n真正写入由用户确认后调用 POST /api/test/confidence_batch_commit 完成。\n\n:param after_time: 可选时间筛选，仅处理分析完成时间在此时间之后的记录\n:param jira_ids: 可选 Jira 号列表（逗号分隔），指定时仅处理这些记录，忽略 after_time 和 only_empty",
+        "description": "置信度批量写入（**只读分析**）：计算 rootcause + AI问题分析根因，对比语义相似度得出置信度\n\n本端点不写多维表格：只把每条待写字段（write_fields）通过 SSE 推给页面，\n真正写入由用户确认后调用 POST /api/test/confidence_batch_commit 完成。\n\n:param after_time: 可选时间筛选，仅处理分析开始时间在此时间之后的记录\n:param jira_ids: 可选 Jira 号列表（逗号分隔），指定时仅处理这些记录，忽略 after_time 和 only_empty",
         "operationId": "test_confidence_batch_write_api_test_confidence_batch_write_get",
         "parameters": [
           {
@@ -3165,6 +3518,25 @@
         "summary": "Test Prod Csv Bitable",
         "description": "读取批量执行 CSV 的 Jira 号，聚合多维表格分析数据（分析结果/触发来源/置信度/rootcause 等）",
         "operationId": "test_prod_csv_bitable_api_test_prod_csv_bitable_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/prod_batch_run/stop": {
+      "post": {
+        "summary": "Stop Prod Batch Run",
+        "description": "功能测试「批量执行」停止：当前正在提取的 Jira 完成并写云端后，取消后续提取/执行队列",
+        "operationId": "stop_prod_batch_run_api_test_prod_batch_run_stop_post",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -3492,6 +3864,97 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/regression_form_query": {
+      "post": {
+        "summary": "Regression Form Query",
+        "description": "表单查找回归 Step1：按创建日期查询 VCS BUG 多维表格，附带云端触发时间缓存状态\n\nfilter_problem_time=True 时额外查询问题发生时间字段，并只返回有值的记录。",
+        "operationId": "regression_form_query_api_test_regression_form_query_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/regression_form_extract": {
+      "post": {
+        "summary": "Regression Form Extract",
+        "description": "表单查找回归 Step2：对无缓存的记录提取触发时间（SSE 流式）",
+        "operationId": "regression_form_extract_api_test_regression_form_extract_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/regression_form_run": {
+      "post": {
+        "summary": "Regression Form Run",
+        "description": "表单查找回归 Step3：批量执行有触发时间的记录（仅线上，无视去重，SSE 流式）",
+        "operationId": "regression_form_run_api_test_regression_form_run_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/regression_date_load": {
+      "post": {
+        "summary": "Regression Date Load",
+        "description": "按分析开始时间加载线上失败记录，按日期+人工审核原因分组",
+        "operationId": "regression_date_load_api_test_regression_date_load_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/regression_filter_ai": {
+      "post": {
+        "summary": "Regression Filter Ai",
+        "description": "批量检查 Jira 号是否有 AI 初步分析结果（customfield_13714）",
+        "operationId": "regression_filter_ai_api_test_regression_filter_ai_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
               }
             }
           }
@@ -3840,6 +4303,25 @@
         }
       }
     },
+    "/api/test/form_exec/stop": {
+      "post": {
+        "summary": "Stop Form Exec",
+        "description": "表单执行停止：当前正在提取的 Jira 完成并写云端后，取消后续提取/执行队列",
+        "operationId": "stop_form_exec_api_test_form_exec_stop_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/test/form_exec": {
       "post": {
         "summary": "Form Exec",
@@ -3913,6 +4395,45 @@
         }
       }
     },
+    "/api/test/adp_trace_report": {
+      "get": {
+        "summary": "Adp Trace Report File",
+        "description": "读取 traceid 排查报告（由 log-review-pan-scan 技能生成）",
+        "operationId": "adp_trace_report_file_api_test_adp_trace_report_get",
+        "parameters": [
+          {
+            "name": "jira_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Jira Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/test/adp_batch": {
       "post": {
         "summary": "Test Adp Batch",
@@ -3947,11 +4468,45 @@
         }
       }
     },
+    "/api/test/adp_tables": {
+      "get": {
+        "summary": "Adp Tables",
+        "description": "列出 ADP 多维表格 base 下的所有数据表（供表格查找下拉选择）",
+        "operationId": "adp_tables_api_test_adp_tables_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/test/adp_lookup": {
       "post": {
         "summary": "Test Adp Lookup",
-        "description": "ADP 按 Jira 号查找：多维表格读记录 → 补全字段 → 2个并发执行 → 失败重试一次 → 写回\nmode=manual: 使用传入的 bugids\nmode=auto:   自动从多维表格中查找无报告记录，按顺序取前 limit 条执行",
+        "description": "ADP 按 Jira 号查找：多维表格读记录 → 补全字段 → 2 个并发动态补位 → 失败自动归因 → 统一批量写回\nmode=manual: 使用传入的 bugids\nmode=auto:   自动从多维表格中查找无报告记录，按顺序取前 limit 条执行",
         "operationId": "test_adp_lookup_api_test_adp_lookup_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/batch_ai_run/stop": {
+      "post": {
+        "summary": "Stop Batch Ai Run",
+        "description": "立即停止功能测试批量执行。",
+        "operationId": "stop_batch_ai_run_api_test_batch_ai_run_stop_post",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -3975,6 +4530,1222 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/data_cleanup_preview": {
+      "post": {
+        "summary": "Data Cleanup Preview",
+        "description": "数据沉淀清理预览：按分析开始时间/来源，找失败后又有成功的 Jira 失败记录。",
+        "operationId": "data_cleanup_preview_api_test_data_cleanup_preview_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/data_cleanup_delete": {
+      "post": {
+        "summary": "Data Cleanup Delete",
+        "description": "删除选中的数据沉淀失败记录（前端已确认）。",
+        "operationId": "data_cleanup_delete_api_test_data_cleanup_delete_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/data_multi_errors_query": {
+      "post": {
+        "summary": "Data Multi Errors Query",
+        "description": "查询同 Jira 多次报错记录，按 Jira+来源+错误分类归类，返回全部明细供前端展示。",
+        "operationId": "data_multi_errors_query_api_test_data_multi_errors_query_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/data_multi_errors_copy_review": {
+      "post": {
+        "summary": "Data Multi Errors Copy Review",
+        "description": "将最新的人工审核结果写入指定记录。",
+        "operationId": "data_multi_errors_copy_review_api_test_data_multi_errors_copy_review_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/test/data_multi_errors_delete_old": {
+      "post": {
+        "summary": "Data Multi Errors Delete Old",
+        "description": "删除同 Jira 旧报错记录，仅保留最新一条。",
+        "operationId": "data_multi_errors_delete_old_api_test_data_multi_errors_delete_old_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/config": {
+      "get": {
+        "summary": "Load Obs Config",
+        "description": "读取已保存的 COS 凭据（脱敏返回，不返回明文 SecretKey）",
+        "operationId": "load_obs_config_api_v1_observability_config_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Save Obs Config",
+        "description": "保存 COS 凭据（XOR + base64 加密落盘，不明文存储）",
+        "operationId": "save_obs_config_api_v1_observability_config_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/upload": {
+      "post": {
+        "summary": "Upload Obs File",
+        "description": "文件上传 + SHA-256 去重审计\n\n流程：计算哈希 → 去重校验 → 保存文件 → 落库审计",
+        "operationId": "upload_obs_file_api_v1_observability_upload_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_upload_obs_file_api_v1_observability_upload_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/upload-audits": {
+      "get": {
+        "summary": "Get Upload Audits",
+        "description": "分页查询上传审计记录（按时间倒序）",
+        "operationId": "get_upload_audits_api_v1_observability_upload_audits_get",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 10,
+              "title": "Page Size"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/cases": {
+      "get": {
+        "summary": "Get Cases V1",
+        "description": "分页查询 Case 列表（v1 接口）\n\n- vcu_number: 支持模糊查询（LIKE %keyword%）\n- status: 统一筛选 case_status 或 backflow_status\n- task_type: 筛选 trigger_source（如 jira_analyze / parseFullTicket）\n- 按 finish_time 倒序排列\n- 返回 {\"list\": [...], \"total\": int}",
+        "operationId": "get_cases_v1_api_v1_observability_cases_get",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 10,
+              "title": "Page Size"
+            }
+          },
+          {
+            "name": "vcu_number",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Vcu Number"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Status"
+            }
+          },
+          {
+            "name": "task_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Task Type"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/cases/{case_id}": {
+      "get": {
+        "summary": "Get Case Detail V1",
+        "description": "获取 Case 完整详情（v1 接口，字段名与前端对齐）\n\n包含 decision_chain / hypothesis_table 的 JSON 反序列化，\n确保前端拿到的是对象/数组而非字符串。\n\nauto_fetch=true 时，若 decision_chain 为空则自动获取报告并解析。",
+        "operationId": "get_case_detail_v1_api_v1_observability_cases__case_id__get",
+        "parameters": [
+          {
+            "name": "case_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Case Id"
+            }
+          },
+          {
+            "name": "auto_fetch",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Auto Fetch"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/cases/{case_id}/fetch_report": {
+      "post": {
+        "summary": "Fetch Report For Case",
+        "description": "手动触发：获取 AI 分析报告并强解析 decision_chain / hypothesis_table\n\n三级回退获取报告原文 → parse_raw_report_to_json 正则强解析 → 落库\n容错：所有网络/解析失败只记录日志，不影响服务稳定性。",
+        "operationId": "fetch_report_for_case_api_v1_observability_cases__case_id__fetch_report_post",
+        "parameters": [
+          {
+            "name": "case_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Case Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/case_stats": {
+      "get": {
+        "summary": "Get Case Stats",
+        "description": "获取 Case 统计数据（供台账概览卡片使用）\n\n返回：\n- total: 总用例数\n- analyzed: 已分析数\n- failed: 分析失败数\n- pending: 待分析数\n- avg_confidence: 平均置信度\n- avg_duration: 平均耗时",
+        "operationId": "get_case_stats_api_v1_observability_case_stats_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/cases/{case_id}/report_download": {
+      "get": {
+        "summary": "Download Case Report",
+        "description": "下载 Case 报告原始 MD 文件\n\n查找顺序：case_reports/ → docs/（兼容旧路径）",
+        "operationId": "download_case_report_api_v1_observability_cases__case_id__report_download_get",
+        "parameters": [
+          {
+            "name": "case_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Case Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/sync_feishu": {
+      "post": {
+        "summary": "Sync From Feishu",
+        "description": "手动触发：从飞书多维表格拉取最新数据并同步到 case_info\n\n优先使用飞书 API 直接拉取线上数据，失败则回退到本地 CSV/TSV 文件。",
+        "operationId": "sync_from_feishu_api_v1_observability_sync_feishu_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/batch_fetch_reports": {
+      "post": {
+        "summary": "Batch Fetch Reports",
+        "description": "批量拉取 AI 分析报告并填充 Case 详情\n\nsource: pc=只拉取parseFullTicket, online=只拉取jira_analyze, 空=全部\n优化：缓存文档集合 + 缓存链接映射 + 10线程并行下载 + 5线程并行解析",
+        "operationId": "batch_fetch_reports_api_v1_observability_batch_fetch_reports_post",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Source"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/obs/cases": {
+      "get": {
+        "summary": "Get Cases",
+        "description": "分页查询 Case 列表，支持筛选",
+        "operationId": "get_cases_api_obs_cases_get",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "title": "Page Size"
+            }
+          },
+          {
+            "name": "vcu_number",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Vcu Number"
+            }
+          },
+          {
+            "name": "case_status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Case Status"
+            }
+          },
+          {
+            "name": "backflow_status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Backflow Status"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Upsert Case",
+        "description": "创建或更新 Case（按 case_id 去重）",
+        "operationId": "upsert_case_api_obs_cases_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaseUpsertRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/obs/cases/{case_id}": {
+      "get": {
+        "summary": "Get Case Detail",
+        "description": "获取 Case 完整详情（含 decision_chain / hypothesis_table）",
+        "operationId": "get_case_detail_api_obs_cases__case_id__get",
+        "parameters": [
+          {
+            "name": "case_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Case Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Case",
+        "description": "软删除指定 Case",
+        "operationId": "delete_case_api_obs_cases__case_id__delete",
+        "parameters": [
+          {
+            "name": "case_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Case Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/obs/audits": {
+      "get": {
+        "summary": "Get Audits",
+        "description": "获取最近上传审计记录",
+        "operationId": "get_audits_api_obs_audits_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Create Audit",
+        "description": "创建上传审计记录",
+        "operationId": "create_audit_api_obs_audits_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuditCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/obs/audits/check": {
+      "post": {
+        "summary": "Check Hash",
+        "description": "检查文件哈希是否已存在（去重）",
+        "operationId": "check_hash_api_obs_audits_check_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HashCheckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/cases/{case_id}/retest": {
+      "post": {
+        "summary": "Trigger Retest V1",
+        "description": "触发一键复测（后台线程执行，立即返回 task_id）\n\n复用项目既有模式：threading.Thread(daemon=True) + 状态字典轮询。\nWorker 内部调用 diana_client._llm_chat() 进行 AI 分析。",
+        "operationId": "trigger_retest_v1_api_v1_observability_cases__case_id__retest_post",
+        "parameters": [
+          {
+            "name": "case_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Case Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/tasks/{task_id}": {
+      "get": {
+        "summary": "Get Task Status",
+        "description": "查询复测任务进度（供前端轮询）\n\n返回字段：status(pending/processing/success/failed), progress(0-100), message",
+        "operationId": "get_task_status_api_v1_observability_tasks__task_id__get",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Task Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/obs/retest/{case_id}": {
+      "post": {
+        "summary": "Trigger Retest",
+        "description": "触发一键复测（兼容旧路径，内部复用 v1 任务机制）",
+        "operationId": "trigger_retest_api_obs_retest__case_id__post",
+        "parameters": [
+          {
+            "name": "case_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Case Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/obs/retest/{case_id}/status": {
+      "get": {
+        "summary": "Get Retest Status",
+        "description": "轮询复测任务状态（兼容旧路径）",
+        "operationId": "get_retest_status_api_obs_retest__case_id__status_get",
+        "parameters": [
+          {
+            "name": "case_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Case Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/cases/{case_id}/diagnose": {
+      "post": {
+        "summary": "Trigger Diagnose",
+        "description": "触发诊断管线（后台线程执行完整诊断 Steps 0-9）",
+        "operationId": "trigger_diagnose_api_v1_observability_cases__case_id__diagnose_post",
+        "parameters": [
+          {
+            "name": "case_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Case Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/cases/{case_id}/diagnose/status": {
+      "get": {
+        "summary": "Get Diagnose Status",
+        "description": "查询诊断状态：返回该 case 最新的诊断任务状态",
+        "operationId": "get_diagnose_status_api_v1_observability_cases__case_id__diagnose_status_get",
+        "parameters": [
+          {
+            "name": "case_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Case Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/observability/sync": {
+      "post": {
+        "summary": "Sync Cases",
+        "description": "从 docs/ 目录扫描 CSV 文件，增量同步到 Case 数据库\n\n返回 {\"total\": int, \"inserted\": int, \"skipped\": int}",
+        "operationId": "sync_cases_api_v1_observability_sync_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/jobs": {
+      "get": {
+        "summary": "List Jobs",
+        "description": "列出最近的后台作业（跑批任务的 id/状态/进度），新→旧",
+        "operationId": "list_jobs_api_jobs_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/jobs/{job_id}": {
+      "get": {
+        "summary": "Get Job",
+        "description": "查询单个作业的状态与进度",
+        "operationId": "get_job_api_jobs__job_id__get",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/jobs/{job_id}/stop": {
+      "post": {
+        "summary": "Stop Job",
+        "description": "请求停止某个作业（只置位它自己的停止事件，不影响其它作业）",
+        "operationId": "stop_job_api_jobs__job_id__stop_post",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -4063,6 +5834,50 @@
             "ok": false
           }
         ]
+      },
+      "AuditCreateRequest": {
+        "properties": {
+          "doc_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doc Id"
+          },
+          "file_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Name"
+          },
+          "cos_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cos Hash"
+          },
+          "upload_status": {
+            "type": "string",
+            "title": "Upload Status",
+            "default": "success"
+          }
+        },
+        "type": "object",
+        "title": "AuditCreateRequest"
       },
       "AuditRequest": {
         "properties": {
@@ -4172,6 +5987,11 @@
             "type": "string",
             "contentMediaType": "application/octet-stream",
             "title": "File"
+          },
+          "filter_statuses": {
+            "type": "string",
+            "title": "Filter Statuses",
+            "default": ""
           }
         },
         "type": "object",
@@ -4202,6 +6022,27 @@
         "type": "object",
         "title": "Body_upload_bug_file_api_test_upload_bug_file_post"
       },
+      "Body_upload_obs_file_api_v1_observability_upload_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "File",
+            "description": "Case 档案文件"
+          },
+          "target_kb": {
+            "type": "string",
+            "title": "Target Kb",
+            "description": "目标知识库名称",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_upload_obs_file_api_v1_observability_upload_post"
+      },
       "BugidListRequest": {
         "properties": {
           "bugids": {
@@ -4211,6 +6052,18 @@
             "type": "array",
             "title": "Bugids",
             "description": "Jira 编号列表"
+          },
+          "cache_only": {
+            "type": "boolean",
+            "title": "Cache Only",
+            "description": "仅读取云端已有时间，不访问 Jira 补提取",
+            "default": false
+          },
+          "include_error_mapping": {
+            "type": "boolean",
+            "title": "Include Error Mapping",
+            "description": "是否查询数据沉淀最新错误映射",
+            "default": false
           }
         },
         "type": "object",
@@ -4296,6 +6149,144 @@
         "title": "CancelDiagRequest",
         "description": "取消诊断请求"
       },
+      "CaseUpsertRequest": {
+        "properties": {
+          "case_id": {
+            "type": "string",
+            "title": "Case Id",
+            "description": "Case 唯一标识"
+          },
+          "vcu_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vcu Number"
+          },
+          "finish_time": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finish Time"
+          },
+          "duration": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration"
+          },
+          "conf": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conf"
+          },
+          "converged": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Converged",
+            "default": false
+          },
+          "case_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Case Status"
+          },
+          "backflow_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backflow Status"
+          },
+          "problem_desc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Problem Desc"
+          },
+          "root_cause_summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Root Cause Summary"
+          },
+          "decision_chain": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decision Chain"
+          },
+          "hypothesis_table": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hypothesis Table"
+          }
+        },
+        "type": "object",
+        "required": [
+          "case_id"
+        ],
+        "title": "CaseUpsertRequest"
+      },
       "ClassifyDocsRequest": {
         "properties": {
           "date": {
@@ -4315,6 +6306,28 @@
         "title": "ClassifyDocsRequest",
         "description": "评论分析文档分类"
       },
+      "ConfigSaveRequest": {
+        "properties": {
+          "secret_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Secret Id",
+            "description": "COS SecretId"
+          },
+          "secret_key": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Secret Key",
+            "description": "COS SecretKey"
+          }
+        },
+        "type": "object",
+        "required": [
+          "secret_id",
+          "secret_key"
+        ],
+        "title": "ConfigSaveRequest"
+      },
       "DiagnoseRequest": {
         "properties": {
           "bugid": {
@@ -4327,6 +6340,18 @@
             "type": "string",
             "title": "Err Msg",
             "description": "错误信息",
+            "default": ""
+          },
+          "error_class": {
+            "type": "string",
+            "title": "Error Class",
+            "description": "错误分类（优先于错误信息）",
+            "default": ""
+          },
+          "error_type": {
+            "type": "string",
+            "title": "Error Type",
+            "description": "错误类型（ErrorType 枚举，最高优先级）",
             "default": ""
           },
           "problem_time": {
@@ -4352,6 +6377,18 @@
             "title": "Skip Video Cache",
             "description": "跳过视频缓存",
             "default": false
+          },
+          "boot_id": {
+            "type": "string",
+            "title": "Boot Id",
+            "description": "服务启动标识；服务重启后旧批量任务自动失效",
+            "default": ""
+          },
+          "human_review": {
+            "type": "string",
+            "title": "Human Review",
+            "description": "人工审核结果",
+            "default": ""
           }
         },
         "type": "object",
@@ -4443,6 +6480,20 @@
         "type": "object",
         "title": "HTTPValidationError"
       },
+      "HashCheckRequest": {
+        "properties": {
+          "cos_hash": {
+            "type": "string",
+            "title": "Cos Hash",
+            "description": "文件内容 SHA256 哈希值"
+          }
+        },
+        "type": "object",
+        "required": [
+          "cos_hash"
+        ],
+        "title": "HashCheckRequest"
+      },
       "ReExtractScanRequest": {
         "properties": {
           "cache_only": {
@@ -4486,6 +6537,12 @@
             "type": "boolean",
             "title": "No Manual Review",
             "description": "排除已人工审核",
+            "default": false
+          },
+          "exclude_same_source_success": {
+            "type": "boolean",
+            "title": "Exclude Same Source Success",
+            "description": "过滤同 Jira 同来源已有成功记录",
             "default": false
           }
         },

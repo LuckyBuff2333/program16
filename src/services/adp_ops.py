@@ -42,6 +42,13 @@ CONTENT_SAFETY_CONTINUE_PROMPT = (
     "请输出：结论、根因、影响模块、触发条件、修复建议，并生成 HTML 报告。"
 )
 
+# 迟到报告续接话术：同一会话内已有分析结论，只补报告文件
+# 关键点：不重发原始消息（避免平台重新拉附件、重复整轮推理，339 万 input token 再跑一遍）
+LATE_REPORT_CONTINUE_PROMPT = (
+    "请基于当前会话已完成的分析结论，直接产出 HTML 分析报告并上传，返回可下载链接。"
+    "不要重新下载附件、不要重复已输出的分析过程，只补齐报告文件。"
+)
+
 # 并发限流码：原样重发原始请求（会话是空的）
 RATE_LIMIT_CODES = {"460011", "460031"}
 
@@ -123,6 +130,10 @@ def _get_adp_cfg() -> dict:
         "trace_report_base": cfg.get("trace_report_base", "http://127.0.0.1:8060"),
         "trace_report_folder": cfg.get("trace_report_folder", ""),
         "sse_read_timeout": int(cfg.get("sse_read_timeout", 180)),
+        # 迟到报告检测：第 1 轮等多久后用续接话术补报告（秒），第 2 轮全量重发兜底的等待（秒）
+        "late_report_wait": int(cfg.get("late_report_wait", 120)),
+        "late_report_wait2": int(cfg.get("late_report_wait2", 300)),
+        "late_report_max_rounds": int(cfg.get("late_report_max_rounds", 2)),
         "report_folder": cfg.get("report_folder", ""),
         "batch_report_folder": cfg.get("batch_report_folder", ""),
     }
@@ -468,6 +479,9 @@ def call_adp_sse_stream(message: str, keepalive_cb=None, max_retries: int = 3, s
             elapsed += 0.5
         return False
     adp_cfg = _get_adp_cfg()
+    # 是否为首次调用：传入 conversation_id 说明这是续接轮。
+    # 续接轮由外层 run_adp_single 统一做续接决策，本层再检测会内外嵌套、放大耗时
+    _is_first_call = conversation_id is None
     # 支持续接场景：复用传入的 conversation_id，否则生成新的
     conv_id = conversation_id or uuid.uuid4().hex[:32]
     payload = {
@@ -720,24 +734,43 @@ def call_adp_sse_stream(message: str, keepalive_cb=None, max_retries: int = 3, s
         return False
 
     stream_sec = (end_ts - start_ts) / 1000 if start_ts and end_ts else 0
-    if full_text and len(full_text) > 500 and not _has_downloadable_report() and error_code not in FATAL_ERROR_CODES:
+    # 内容安全拦截（460502）不在本层处理：交外层 run_adp_single 发脱敏续接话术。
+    # 本层若全量重发，会把被拦截的原文再送一遍，大概率再次触发拦截，还白白重跑整轮推理
+    _late_rounds = int(adp_cfg.get("late_report_max_rounds", 2))
+    if (full_text and len(full_text) > 500 and not _has_downloadable_report()
+            and error_code not in FATAL_ERROR_CODES
+            and error_code not in CONTENT_SAFETY_CODES
+            and _is_first_call):
         if stream_sec <= 300:
             logger.info("ADP 正常收口但无报告（%.0fs < 5分钟），跳过迟到检测", stream_sec)
         else:
-            for round_idx in range(2):  # 最多 2 轮，每轮等 5 分钟，总计最多 10 分钟
-                wait_sec = 300
-                logger.info("ADP 无 HTML 报告信号，%d 秒后尝试第 %d 轮续接...", wait_sec, round_idx + 1)
+            for round_idx in range(_late_rounds):
+                # 第 1 轮短等待 + 续接话术；第 2 轮长等待 + 全量重发兜底
+                wait_sec = (int(adp_cfg.get("late_report_wait", 120)) if round_idx == 0
+                            else int(adp_cfg.get("late_report_wait2", 300)))
+                logger.info("ADP 无 HTML 报告信号（conv=%s trace=%s），%d 秒后尝试第 %d 轮续接...",
+                            conv_id[:12], trace_id[:12], wait_sec, round_idx + 1)
                 if keepalive_cb:
                     keepalive_cb(round(time.time() - t0, 1))
                 if _interruptible_sleep(wait_sec):
                     logger.info("ADP 续接等待中被停止")
                     break
-                logger.info("续接 ADP 会话（第 %d 轮）...", round_idx + 1)
+                # 第 1 轮用我们的续接话术（复用同一会话，平台基于已有上下文补报告，
+                # 不重拉附件、不重复整轮推理）；第 2 轮回退全量重发，保证报告最终能落地
+                _use_prompt = (round_idx == 0)
+                logger.info("续接 ADP 会话（第 %d 轮，%s）...", round_idx + 1,
+                            "续接话术" if _use_prompt else "全量重发兜底")
                 prev_text_len = len(full_text)
                 prev_file_count = len(file_urls)
                 try:
                     payload2 = dict(payload)
                     payload2["RequestId"] = uuid.uuid4().hex[:32]
+                    # 复用平台认可的会话（平台 response.created 返回的 ConversationId 优先），
+                    # 保证续接时上下文不丢、不会另起一轮全量分析
+                    if conv_seen:
+                        payload2["ConversationId"] = conv_seen
+                    if _use_prompt:
+                        payload2["Contents"] = [{"Type": "text", "Text": LATE_REPORT_CONTINUE_PROMPT}]
                     client2 = httpx.Client(timeout=httpx.Timeout(adp_cfg["timeout"], connect=30))
                     try:
                         with client2.stream("POST", adp_cfg["url"], json=payload2,
@@ -810,9 +843,13 @@ def call_adp_sse_stream(message: str, keepalive_cb=None, max_retries: int = 3, s
                 if _has_downloadable_report():
                     logger.info("ADP 续接第 %d 轮检测到 HTML 报告信号", round_idx + 1)
                     break
-                # 无变化，不再等待
+                # 无变化：第 1 轮（续接话术）没拿到报告时继续第 2 轮全量重发兜底；
+                # 只有最后一轮仍无变化才真的停止
                 has_change = (len(full_text) > prev_text_len or len(file_urls) > prev_file_count)
                 if not has_change:
+                    if round_idx == 0 and _late_rounds > 1:
+                        logger.info("ADP 续接第 1 轮无新内容，继续第 2 轮全量重发兜底")
+                        continue
                     logger.info("ADP 续接第 %d 轮无新内容，停止等待", round_idx + 1)
                     break
     elapsed_sec = (end_ts - start_ts) / 1000 if start_ts and end_ts else 0
@@ -837,10 +874,10 @@ def call_adp_sse(message: str) -> tuple:
 
 
 # ===== ADP MCP 通道（app_id + API Key，不依赖应用密钥 AppKey）=====
-# 背景：ADP 的 /adp/v2/chat 只认 body 里的 AppKey。新应用（app_id=2132302754952427009）
-# 目前没有可用的 AppKey（官方 describe_app_id_by_app_key 反查报 4505004），
-# 因此改走 MCP 网关的 experience_chat 工具：用 app_id + API Key 触发同一个智能体。
-# 旧方案（AppKey + SSE 流式）完整保留，通过配置 adp.call_channel=sse 即可切回。
+# 背景：ADP 的 /adp/v2/chat 只认 body 里的 AppKey。当前应用（app_id=2133391435256404929）
+# 已重新下发可用 AppKey，SSE 通道实测鉴权与完整往返均正常（配置 adp.call_channel=sse）；
+# MCP 网关的 experience_chat 通道作为备用保留：用 app_id + API Key 触发同一个智能体。
+# 旧方案（AppKey + SSE 流式）完整保留，通过配置 adp.call_channel 在 sse / mcp 间切换。
 
 def _mcp_parse_body(text: str) -> dict:
     """解析 MCP 响应体：application/json 直返，或 text/event-stream 取最后一帧 data 行。"""
@@ -1340,13 +1377,68 @@ def _extract_report_url(text: str, file_urls: list) -> tuple:
 
 # ===== 回复形态判断辅助函数 =====
 
+# 结尾残缺：句子停在连接符上（逗号、顿号、冒号、未闭合括号等）
+DANGLING_TAIL_CHARS = "，,、：:；;（(【[「《\"'“”‘’~-—"
+# 结尾残缺：以引导词收尾（后面本该有内容却没写出来）
+DANGLING_TAIL_PATTERN = re.compile(
+    r"(如下表|如下所示|如下|以下|例如|比如|包括|首先|其次|然后|最后|因此|所以|因为|由于|"
+    r"但是|然而|以及|或者|具体|详见|即|第[一二三][步点项条个]?)$"
+)
+
+
+def _ends_with_incomplete_sentence(reply: str) -> bool:
+    """结尾没有形成完整的一句话 → 判为截断。
+
+    只看最后一行（剥掉列表符号与 markdown 标记），避免把正常的列表收尾误判成截断。
+    """
+    import re as _re
+    text = (reply or "").rstrip()
+    if not text:
+        return False
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    last = _re.sub(r"^(?:[-*+•>#]+\s*|\d+[.、)）]\s*|\([^)]{0,8}\)\s*)+", "", lines[-1]).strip()
+    if not last:
+        return False
+    # 纯符号行（分隔线、标题符等）不是句子，不参与判定
+    if not _re.search(r"[\w一-鿿]", last):
+        return False
+    # 括号/引号不成对 → 断在半截
+    for _l, _r in (("（", "）"), ("(", ")"), ("【", "】"), ("[", "]"),
+                   ("「", "」"), ("《", "》"), ("“", "”")):
+        if last.count(_l) != last.count(_r):
+            return True
+    # 停在连接符上 → 句子没写完
+    if last[-1] in DANGLING_TAIL_CHARS:
+        return True
+    # 以引导词收尾 → 后面本该有内容却没有
+    if DANGLING_TAIL_PATTERN.search(last):
+        return True
+    return False
+
+
 def _looks_truncated(reply: str) -> bool:
-    """疑似截断：三条件同时成立（长文 + 无收尾章节 + 非终止符结尾）"""
-    if len(reply) < 2000:
+    """疑似截断：
+    1) 长文 + 无收尾章节 + 非终止符结尾（原三条件）；
+    2) 结尾没有形成完整的一句话（停在连接符/未闭合符号/引导词处）。
+    """
+    text = reply or ""
+    if not text:
         return False
-    if any(k in reply for k in COMPLETE_SECTION_MARKERS):
+    if len(text) >= 2000:
+        if any(k in text for k in COMPLETE_SECTION_MARKERS):
+            # 已有收尾章节时，只在结尾明显残缺时才判截断
+            return _ends_with_incomplete_sentence(text)
+        if text.rstrip()[-1:] not in "。！？!?…）)】」》\"'":
+            return True
+        return _ends_with_incomplete_sentence(text)
+    # 短文本：只判「结尾没形成完整句子」，并排除澄清/拒答话术（它们不是截断）
+    if len(text) < 10:
         return False
-    return reply.rstrip()[-1:] not in "。！？!?…）)】」》\"'"
+    if any(k in text for k in CLARIFY_KEYWORDS) or any(k in text for k in REFUSAL_KEYWORDS):
+        return False
+    return _ends_with_incomplete_sentence(text)
 
 
 CONCLUDED_MARKERS = ["没有可推进", "分析完成", "无更多工作", "请给新指令",
@@ -1528,7 +1620,7 @@ def classify_adp_failure(error: str = "", full_text: str = "", attachment_count:
         text_lower = text_short.lower()
         # 回复形态判断：截断
         if _looks_truncated(full_text):
-            return "ADP分析输出被截断(%d字、无收尾章节)" % len(full_text)
+            return "ADP分析输出被截断(%d字、结尾不完整)" % len(full_text)
         # 回复形态判断：澄清/拒答（文本关键词）
         is_cr, reason = _looks_like_clarify_or_refusal(full_text, reply_method)
         if is_cr:
@@ -1786,43 +1878,54 @@ def _parse_total_minutes(value) -> float:
         return 0.0
 
 
-def _update_all_records_field(app_token: str, table_id: str, field_name: str, value: str):
-    """把整张表的一个字段统一写成 value（分批 100 条）。"""
-    from src.clients import feishu_client
-    records = feishu_client.list_bitable_records(app_token, table_id)
-    updates = [{"record_id": r.get("record_id"), "fields": {field_name: value}}
-               for r in records if r.get("record_id")]
-    for i in range(0, len(updates), 100):
-        feishu_client.update_bitable_records(app_token, table_id, updates[i:i + 100])
+def batch_wall_minutes(results: list) -> float:
+    """批次实际耗时（分）：批次内最早 start_time ~ 最晚 end_time 的差值。
 
-
-def apply_adp_batch_total(app_token: str, selected_table_id: str, master_table_id: str,
-                          batch_minutes: float, batch_has_success: bool):
-    """记录一次批次的耗时。
-
-    - 批次表：整表写本批次总耗时；
-    - 数据表：整表写累计总耗时（已有总耗时 + 本批次）；
-    - 全失败批次不记录。
+    口径：总耗时按「执行这一批的实际耗时」累加，而不是把每条记录的耗时相加。
+    并行执行的批次，墙钟耗时约等于最长的那条，而不是各条之和。
     """
-    if not batch_has_success or batch_minutes <= 0:
+    from datetime import datetime as _dt
+    starts, ends = [], []
+    for r in results or []:
+        for key, bucket in (("start_time", starts), ("end_time", ends)):
+            try:
+                bucket.append(_dt.strptime(str(r.get(key) or "").strip(),
+                                           "%Y-%m-%d %H:%M:%S"))
+            except (TypeError, ValueError):
+                continue
+    if not starts or not ends:
+        return 0.0
+    minutes = (max(ends) - min(starts)).total_seconds() / 60.0
+    return round(max(0.0, minutes), 1)
+
+
+def apply_adp_batch_total(app_token: str, selected_table_id: str,
+                          batch_minutes: float, batch_has_success: bool):
+    """累加本次执行所选表的「总耗时(分)」。
+
+    口径：总耗时 = 表内当前总耗时 + 本批次实际耗时
+    - 本批次实际耗时 = 批次内最早 start_time ~ 最晚 end_time 的差值（batch_wall_minutes）
+    - 表内当前总耗时取现有「总耗时(分)」最大值（整表同一值），在其上累加
+    - 全失败批次不记录；只处理本次选中的表，不读取、不修改其它子表或主表
+    """
+    if not batch_has_success or not selected_table_id:
         return
     from src.clients import feishu_client
-    minutes = round(float(batch_minutes), 1)
     try:
-        # 当前批次表：整表统一写本批次总耗时，不累加历史
-        if selected_table_id:
-            _update_all_records_field(app_token, selected_table_id, "总耗时(分)", f"{minutes:.1f}")
-        # 单独的数据表：写累计总耗时（仅当它不是当前批次表）
-        if master_table_id and master_table_id != selected_table_id:
-            records = feishu_client.list_bitable_records(app_token, master_table_id)
-            base = max((_parse_total_minutes((r.get("fields") or {}).get("总耗时(分)"))
-                        for r in records), default=0.0)
-            total = round(base + minutes, 1)
-            updates = [{"record_id": r.get("record_id"), "fields": {"总耗时(分)": f"{total:.1f}"}}
-                       for r in records if r.get("record_id")]
-            for i in range(0, len(updates), 100):
-                feishu_client.update_bitable_records(app_token, master_table_id, updates[i:i + 100])
-            logger.info("ADP 总耗时更新: 本批次 %.1f 分，数据表累计 %.1f 分", minutes, total)
+        minutes = round(float(batch_minutes or 0), 1)
+        if minutes <= 0:
+            logger.info("ADP 本批次实际耗时为 0，不累加总耗时")
+            return
+        records = feishu_client.list_bitable_records(app_token, selected_table_id)
+        base = max((_parse_total_minutes((r.get("fields") or {}).get("总耗时(分)"))
+                    for r in records), default=0.0)
+        total = round(base + minutes, 1)
+        updates = [{"record_id": r.get("record_id"), "fields": {"总耗时(分)": f"{total:.1f}"}}
+                   for r in records if r.get("record_id")]
+        for i in range(0, len(updates), 100):
+            feishu_client.update_bitable_records(app_token, selected_table_id, updates[i:i + 100])
+        logger.info("ADP 总耗时累计: 表 %s 当前 %.1f 分 + 本批次实际耗时 %.1f 分 = %.1f 分",
+                    selected_table_id[:8], base, minutes, total)
     except Exception as e:
         logger.warning("ADP 总耗时写入失败: %s", e)
 
@@ -2045,11 +2148,16 @@ def write_adp_to_feishu(jira_key: str, fields_dict: dict) -> dict:
                 write_fields["分析失败归因"] = (existing + suffix).strip()
         feishu_client.update_bitable_records(app_token, table_id,
                                               [{"record_id": record_id, "fields": write_fields}])
-        # 单条流程：成功时把本条耗时累计到数据表总耗时（不回写批次表）
+        # 单条流程：单条即一批，按该条实际耗时（start_time ~ end_time）累加总耗时
         if fields_dict.get("完成状态") in ("完成", "降级完成"):
-            _minutes = _parse_total_minutes(fields_dict.get("耗时(分)"))
-            _master_id = _get_adp_cfg().get("bitable_master_table_id", "")
-            apply_adp_batch_total(app_token, "", _master_id, _minutes, True)
+            try:
+                _wall = batch_wall_minutes([{
+                    "start_time": fields_dict.get("start_time", ""),
+                    "end_time": fields_dict.get("end_time", ""),
+                }])
+                apply_adp_batch_total(app_token, table_id, _wall, True)
+            except Exception as _te:
+                logger.warning("ADP 单条总耗时累加失败: %s", _te)
         logger.info("ADP 飞书写入成功: %s -> %s", jira_key, list(write_fields.keys()))
         return {"ok": True, "record_id": record_id, "message": "写入成功", "fields": write_fields}
     except Exception as e:
@@ -2308,7 +2416,9 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                 and results.get("分析失败归因") in (
                     "分析完成但未产出HTML报告", "未完成（疑似流中断）",
                 )
-                or _looks_truncated(full_text)
+                # 结尾没写完 → 发"继续"；已拿到报告链接或智能体在追问澄清时不再续接
+                or (_looks_truncated(full_text) and not results.get("_report_url")
+                    and not _clarify)
                 or _trunc_mid
                 or _concluded
                 or (not _clarify and _no_report and _looks_like_process_narration(full_text))
@@ -2388,7 +2498,9 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
             # 合并结果
             _prev_len = len(full_text)
             full_text += ("\n" + cont_text) if cont_text else ""
-            if _trunc_mid:
+            # 续接无实质进展（工具截断或结尾残缺）：连续 2 轮新增不足 200 字就切换为直接出报告
+            _still_truncated = _looks_truncated(full_text) and not results.get("_report_url")
+            if _trunc_mid or _still_truncated:
                 if len(full_text) - _prev_len < 200:
                     _no_progress_rounds += 1
                     if _no_progress_rounds >= 2:

@@ -235,11 +235,17 @@
       <!-- ====== Tab 3: 表格查找执行 ====== -->
       <el-tab-pane label="表格查找执行" name="lookup">
         <el-card shadow="never">
-          <div v-if="lookup.tables.length" style="margin-bottom:8px;display:flex;align-items:center;gap:8px">
-            <span style="font-size:13px;color:#606266">当前查找表格：</span>
-            <el-select v-model="lookup.tableId" size="small" style="width:280px" @change="onLookupTableChange">
-              <el-option v-for="t in lookup.tables" :key="t.table_id" :label="t.name" :value="t.table_id"></el-option>
-            </el-select>
+          <div style="margin-bottom:8px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <template v-if="lookup.tables.length">
+              <span style="font-size:13px;color:#606266">当前查找表格：</span>
+              <el-select v-model="lookup.tableId" size="small" style="width:280px" @change="onLookupTableChange">
+                <el-option v-for="t in lookup.tables" :key="t.table_id" :label="t.name" :value="t.table_id"></el-option>
+              </el-select>
+            </template>
+            <span style="font-size:13px;color:#606266">并行数：</span>
+            <el-input-number v-model="lookup.parallel" :min="1" :max="20" :step="1" step-strictly
+              size="small" style="width:100px" :disabled="lookup.running"></el-input-number>
+            <span style="font-size:12px;color:#909399">动态队列：一个分析完自动补下一个</span>
           </div>
           <el-alert type="info" :closable="false" show-icon
             title="根据 Jira 号从 ADP 多维表格查找记录，读取描述和问题发生时间（缺失则用 Jira API 补全），调用 ADP 分析后写回该行（跳过一致性判定）。"></el-alert>
@@ -291,6 +297,7 @@
             AI已分析: {{ lookup.progress.aiFiltered }}
           </el-tag>
           <el-tag type="success" size="small">匹配: {{ lookup.progress.matched }}</el-tag>
+          <el-tag type="info" size="small">并行: {{ lookup.parallel }}</el-tag>
           <span style="font-size:13px;color:#606266">
             已处理 {{ lookup.results.length }}/{{ lookup.progress.total }}
             | 成功 <span style="color:#67c23a;font-weight:600">{{ lookup.progress.success }}</span>
@@ -408,7 +415,7 @@ export default {
       },
       lookup: {
         input: '', running: false, progress: null, results: [], currentBatch: null, runningItems: [],
-        mode: 'manual', limit: 10, filterAiPreliminary: false, abortCtrl: null, error: '', tableName: '',
+        mode: 'manual', limit: 10, parallel: 6, filterAiPreliminary: false, abortCtrl: null, error: '', tableName: '',
         tables: [], tableId: '',
       },
     };
@@ -632,8 +639,10 @@ export default {
       try {
         const body = isAuto
           ? { mode: 'auto', limit: this.lookup.limit,
-              table_id: this.lookup.tableId, table_name: this.lookup.tableName }
-          : { bugids, table_id: this.lookup.tableId, table_name: this.lookup.tableName };
+              table_id: this.lookup.tableId, table_name: this.lookup.tableName,
+              batch_size: this.lookup.parallel }
+          : { bugids, table_id: this.lookup.tableId, table_name: this.lookup.tableName,
+              batch_size: this.lookup.parallel };
         const resp = await fetch('/api/test/adp_lookup', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),

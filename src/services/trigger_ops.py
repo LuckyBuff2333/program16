@@ -38,7 +38,6 @@ def _read_trigger_time(fields: dict) -> str:
 _trigger_time_table_cache = {"app_token": "", "table_ids": [], "inited": False}
 _trigger_time_bugid_cache = {}  # {jira号: (table_id, record_id, trigger_time)}
 _last_cache_load_partial = False
-_TRIGGER_TIME_TABLE_LIMIT = 500
 
 # 从共享模块导入公共工具和状态
 from src.api.routes.shared import (
@@ -73,8 +72,9 @@ _record_write_lock = threading.Lock()
 # 单条记录缓存：bugid -> (table_id, record_id, trigger_time)
 _trigger_time_bugid_cache = {}
 
-# 单表记录上限
-_TRIGGER_TIME_TABLE_LIMIT = 500
+# 单表记录上限：单表 12000 行（飞书单表硬上限 2 万行，取 60% 留增长余量；
+# 12000 = 24×500，保证每表行数是分页大小的整数倍，全量拉取无尾页浪费）
+_TRIGGER_TIME_TABLE_LIMIT = 12000
 
 # 需要从 server.py 延迟导入的函数（在函数体内 import）
 # _bot_get_trigger_times 等依赖 diagnostics 的函数留在 server.py
@@ -624,30 +624,39 @@ def _search_trigger_time_batch(bugids: list) -> tuple:
     return result, all_found_keys
 
 
+def _count_table_records(app_token: str, tid: str) -> int:
+    """取单表的真实记录总数（list 接口 total 字段，1 次请求）
+
+    不能用 _trigger_time_bugid_cache 统计：那是去重后的 jira 数，
+    同一 jira 存在多行时会漏计，导致表实际行数超过上限。
+    """
+    import httpx as _httpx
+    from src.clients.feishu_client import _bitable_headers, _FEISHU_API
+    url = f"{_FEISHU_API}/bitable/v1/apps/{app_token}/tables/{tid}/records"
+    resp = _httpx.get(url, headers=_bitable_headers(), params={"page_size": 1},
+                      timeout=30, verify=False)
+    resp.raise_for_status()
+    data = resp.json().get("data", {})
+    return int(data.get("total") or 0)
+
+
 def _refresh_table_counts():
-    """刷新各子表的记录数缓存，从 _trigger_time_bugid_cache 统计，缓存空时触发全量加载"""
+    """刷新各子表的真实记录数缓存（按云端 total 统计，5 分钟有效）"""
     import time
     if time.time() - _table_counts_ts[0] < 300 and _table_counts_cache:  # 5分钟有效
         return _table_counts_cache
-    # 优先从已有缓存统计
-    if _trigger_time_bugid_cache:
-        counts = {}
-        for tid, _, _ in _trigger_time_bugid_cache.values():
-            counts[tid] = counts.get(tid, 0) + 1
-        _table_counts_cache.clear()
-        _table_counts_cache.update(counts)
-        _table_counts_ts[0] = time.time()
-        logger.info("表记录数缓存已刷新(从缓存): %s", {k[:8]: v for k, v in counts.items()})
-        return counts
-    # 缓存为空时触发全量加载并统计
-    _ensure_trigger_time_bugid_cache()
+    app_token, table_ids = _get_trigger_time_table_cfg()
     counts = {}
-    for tid, _, _ in _trigger_time_bugid_cache.values():
-        counts[tid] = counts.get(tid, 0) + 1
+    for tid in table_ids:
+        try:
+            counts[tid] = _count_table_records(app_token, tid)
+        except Exception as e:
+            logger.warning("统计触发时间表行数失败 %s: %s", tid, e)
+            counts[tid] = _table_counts_cache.get(tid, 0)
     _table_counts_cache.clear()
     _table_counts_cache.update(counts)
     _table_counts_ts[0] = time.time()
-    logger.info("表记录数缓存已刷新(全量加载): %s", {k[:8]: v for k, v in counts.items()})
+    logger.info("表记录数缓存已刷新(实际行数): %s", {k[:8]: v for k, v in counts.items()})
     return counts
 
 
@@ -1121,8 +1130,8 @@ def _batch_save_trigger_times_to_cloud(items: dict, sources: dict = None, ref_ti
                 _search_trigger_time_batch(list(uncached.keys()))
             except Exception as e:
                 logger.warning("增量搜索触发时间失败，仅处理可确认记录: %s", e)
-            # 只有缓存已有数据时才从缓存统计表容量；缓存为空时不做全表加载
-            table_counts = _refresh_table_counts() if _trigger_time_bugid_cache else {}
+            # 写入前刷新各表真实行数：缓存为空时也要统计，否则会误选已满的表
+            table_counts = _refresh_table_counts()
             for bugid, trigger_time in uncached.items():
                 cached = _trigger_time_bugid_cache.get(bugid)
                 if cached and isinstance(cached, tuple) and len(cached) >= 3:

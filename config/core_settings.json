@@ -12,7 +12,7 @@
   },
   "adp": {
     "app_key": "",
-    "app_id": "2132302754952427009",
+    "app_id": "2133391435256404929",
     "call_channel": "sse",
     "mcp_read_timeout": 1800,
     "space_id": "default_space",
@@ -23,6 +23,9 @@
     "attach_api": "https://dpportal.apps.saic-gm.com/api/logAnalysis/attachments",
     "attach_api_key": "",
     "timeout": 3600,
+    "late_report_wait": 120,
+    "late_report_wait2": 300,
+    "late_report_max_rounds": 2,
     "bitable_app_token": "",
     "bitable_table_id": "tblbZDBbuidowRhX",
     "bitable_table_name": "回归测试-第一批次",

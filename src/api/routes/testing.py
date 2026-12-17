@@ -6631,7 +6631,12 @@ async def test_adp_lookup(request: Request):
     mode = body.get("mode") or "manual"
     bugids = body.get("bugids") or []
     limit = int(body.get("limit") or 10)
-    batch_size = int(body.get("batch_size") or 6)
+    # 并行数（动态队列大小）：前端可调，默认 6；上限 20，避免误设打爆 ADP 平台触发 TPM 墙
+    try:
+        batch_size = int(body.get("batch_size") or 6)
+    except (TypeError, ValueError):
+        batch_size = 6
+    batch_size = max(1, min(batch_size, 20))
     req_table_id = (body.get("table_id") or "").strip()
     req_table_name = (body.get("table_name") or "").strip()
     filter_ai_preliminary = bool(body.get("filter_ai_preliminary", False))
@@ -7199,19 +7204,13 @@ async def test_adp_lookup(request: Request):
         # 增量写回已在执行过程中完成（每 10 条一批），此处仅记录批次总耗时
         _lookup_elapsed = round(_time.time() - _t0, 1)
         try:
-            from src.services.adp_ops import apply_adp_batch_total, _get_adp_cfg
-            _master_id = _get_adp_cfg().get("bitable_master_table_id", "")
+            from src.services.adp_ops import apply_adp_batch_total, batch_wall_minutes
             _batch_ok = any(bool(r.get("ok")) for r in all_results)
-            _batch_minutes = 0.0
-            for _r in all_results:
-                _rd = _r.get("results") or {}
-                try:
-                    _batch_minutes += float(_rd.get("耗时(分)") or 0)
-                except (TypeError, ValueError):
-                    pass
+            # 批次实际耗时 = 本批次最早 start_time ~ 最晚 end_time 的差值（墙钟）
+            _batch_minutes = batch_wall_minutes(all_results)
             await loop.run_in_executor(
                 None, lambda: apply_adp_batch_total(
-                    app_token, table_id, _master_id, _batch_minutes, _batch_ok))
+                    app_token, table_id, _batch_minutes, _batch_ok))
         except Exception:
             logger.warning("ADP lookup 批次总耗时写入失败", exc_info=True)
         if _flush_count:

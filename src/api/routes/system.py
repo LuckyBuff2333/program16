@@ -1,6 +1,7 @@
 """系统管理路由：配置读写、服务控制、概览"""
 import asyncio
 import copy
+import json
 import os
 import shutil
 import signal
@@ -377,17 +378,79 @@ def overview():
     return ok(data)
 
 
-_MAX_APP_LOG_BYTES = 2 * 1024 * 1024 * 1024  # app.log 下载上限 2GB
+_MAX_APP_LOG_BYTES = 2 * 1024 * 1024 * 1024        # app.log 单日下载上限 2GB
+_MAX_APP_LOG_BYTES_TOTAL = 20 * 1024 * 1024 * 1024  # 多日拼接总上限 20GB
+_APP_LOG_CONNECT_TIMEOUT = 30                      # 建连/写超时（秒）
+_APP_LOG_READ_TIMEOUT = 300                        # 读超时（秒，两次数据块之间的最大间隔）
+
+
+def _parse_app_log_range(start_date: str, end_date: str) -> tuple:
+    """解析并校验 app.log 下载日期范围，返回 (start, end, days, is_today)
+
+    - 两端都为空：走下游默认（当天），返回 ("", "", 1, True)
+    - end 晚于今天自动钳制到今天（与下游行为一致）
+    - start 晚于今天 / start > end / 格式非法：抛 ValueError（中文提示）
+    """
+    from datetime import date
+    today = date.today()
+
+    def _one(v: str):
+        try:
+            return date.fromisoformat(v.strip())
+        except ValueError:
+            raise ValueError(f"日期格式非法：{v.strip()}（应为 YYYY-MM-DD）")
+
+    s = (start_date or "").strip()
+    e = (end_date or "").strip()
+    if not s and not e:
+        return "", "", 1, True
+    sd = _one(s) if s else None
+    ed = _one(e) if e else None
+    if ed is None or ed > today:
+        ed = today
+    if sd is None:
+        sd = ed
+    if sd > today:
+        raise ValueError(f"开始日期 {sd.isoformat()} 晚于今天 {today.isoformat()}")
+    if sd > ed:
+        raise ValueError(f"开始日期 {sd.isoformat()} 晚于结束日期 {ed.isoformat()}")
+    return sd.isoformat(), ed.isoformat(), (ed - sd).days + 1, (sd == today and ed == today)
+
+
+async def _app_log_error_detail(resp) -> str:
+    """把下游 400/404/422 的 detail 转成可读中文提示"""
+    body = b""
+    try:
+        body = await resp.aread()
+    except Exception:
+        pass
+    detail = ""
+    try:
+        detail = str((json.loads(body.decode("utf-8", errors="replace")) or {}).get("detail") or "")
+    except Exception:
+        detail = body.decode("utf-8", errors="replace")[:200]
+    code = resp.status_code
+    if code == 404:
+        return f"该日期范围内没有可下载的 app.log 文件（{detail or '下游返回 404'}）"
+    if code == 400:
+        return f"日期范围非法：{detail or '开始日期晚于结束日期'}"
+    if code == 422:
+        return f"日期格式非法：{detail or '应为 YYYY-MM-DD'}"
+    return f"下游返回 {code}：{detail[:200]}"
 
 
 @router.get("/api/applog/download")
-async def download_app_log(source: str = "pc"):
+async def download_app_log(source: str = "pc", start_date: str = "", end_date: str = ""):
     """代理下载远程服务器 app.log（流式落盘 + 体积上限），source=pc|online
 
-    原先用 client.get() 把整个日志读进内存，几 GB 的日志会直接把进程打满；
-    现在改为流式写临时文件，成功后再原子替换，超限即中止并清理半成品。
+    下游已支持按日期范围取日志：start_date/end_date（YYYY-MM-DD，可选，缺省=当天），
+    多天按日期升序拼接；本代理透传日期参数，并回传 X-Log-Files 实际命中文件清单。
     """
     import httpx
+    try:
+        _start, _end, _days, _is_today = _parse_app_log_range(start_date, end_date)
+    except ValueError as ve:
+        return fail(str(ve))
     cfg_all = load_config().get("app_log_server", {})
     # 兼容旧配置：如果没有 pc/online 分层，直接用默认值
     if source not in cfg_all and "host" in cfg_all:
@@ -398,34 +461,56 @@ async def download_app_log(source: str = "pc"):
     port = cfg.get("port", 8001)
     endpoint = cfg.get("endpoint", "/api/logs/download")
     url = f"http://{host}:{port}{endpoint}"
-    # 保存路径：项目根目录/logs/app_{source}.log
+    # 日期范围非空时才拼 query；缺省完全走下游默认（当天），行为与改造前一致
+    if _start:
+        url += f"?start_date={_start}&end_date={_end}"
+    # 保存路径：当天（未指定或就是今天）沿用 app.log/app_online.log；
+    # 历史单日/跨天范围带日期后缀，避免不同范围互相覆盖
     logs_dir = os.path.join(PROJECT_ROOT, "logs")
     os.makedirs(logs_dir, exist_ok=True)
-    filename = "app.log" if source == "pc" else f"app_{source}.log"
+    if not _start or _is_today:
+        filename = "app.log" if source == "pc" else f"app_{source}.log"
+    elif _start == _end:
+        filename = f"app_{source}_{_start}.log"
+    else:
+        filename = f"app_{source}_{_start}_{_end}.log"
     save_path = os.path.join(logs_dir, filename)
     tmp_path = f"{save_path}.part"
     label = "PC" if source == "pc" else "线上"
+    # 体积上限按天数线性放宽（单日 2GB），总量封顶 20GB
+    max_bytes = min(_MAX_APP_LOG_BYTES * _days, _MAX_APP_LOG_BYTES_TOTAL)
     total = 0
+    log_files = []
     try:
-        async with httpx.AsyncClient(timeout=120) as client:
+        timeout = httpx.Timeout(connect=_APP_LOG_CONNECT_TIMEOUT, read=_APP_LOG_READ_TIMEOUT,
+                                write=_APP_LOG_CONNECT_TIMEOUT, pool=_APP_LOG_CONNECT_TIMEOUT)
+        async with httpx.AsyncClient(timeout=timeout) as client:
             async with client.stream("GET", url) as resp:
-                resp.raise_for_status()
+                if resp.status_code != 200:
+                    return fail(await _app_log_error_detail(resp))
+                # 透传下游文件清单：缺失日期会被下游跳过，这里能看到实际命中哪些文件
+                log_files = [x.strip() for x in (resp.headers.get("x-log-files") or "").split(",") if x.strip()]
                 with open(tmp_path, "wb") as f:
                     async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
                         total += len(chunk)
-                        if total > _MAX_APP_LOG_BYTES:
+                        if total > max_bytes:
                             raise ValueError(
-                                f"日志超过 {_MAX_APP_LOG_BYTES // 1024 // 1024}MB 上限"
+                                f"日志超过 {max_bytes // 1024 // 1024}MB 上限"
                                 f"（已下载 {total / 1024 / 1024:.1f}MB），已中止")
                         f.write(chunk)
         os.replace(tmp_path, save_path)
         size_mb = total / 1024 / 1024
-        logger.info("[%s] app.log 已下载到 %s (%.2f MB)", label, save_path, size_mb)
-        return ok({"path": save_path, "size_mb": round(size_mb, 2)}, f"{label} 下载成功")
+        logger.info("[%s] app.log 已下载到 %s (%.2f MB, %d 个文件, 范围 %s~%s)",
+                    label, save_path, size_mb, len(log_files), _start or "今天", _end or "今天")
+        return ok({
+            "path": save_path, "size_mb": round(size_mb, 2),
+            "start_date": _start, "end_date": _end, "days": _days,
+            "files": log_files,
+        }, f"{label} 下载成功（{_start or '今天'} ~ {_end or '今天'}，{len(log_files)} 个文件）")
     except httpx.ConnectError:
         return fail(f"无法连接{source}服务器 {host}:{port}，请检查网络或服务器状态")
     except httpx.TimeoutException:
-        return fail("下载超时（120秒），文件可能过大或网络不稳定")
+        return fail(f"下载超时（读超时 {_APP_LOG_READ_TIMEOUT}秒），文件可能过大或网络不稳定")
     except ValueError as e:
         return fail(str(e))
     except Exception as e:
