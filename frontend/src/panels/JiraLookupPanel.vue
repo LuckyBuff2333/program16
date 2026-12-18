@@ -163,6 +163,10 @@ import { api } from '../composables/utils';
 
 export default {
   name: 'JiraLookupPanel',
+  props: {
+    initialQuery: { type: String, default: '' },
+    autoLookup: { type: Boolean, default: false },
+  },
   data() {
     return {
       activeTab: 'jira',
@@ -198,6 +202,12 @@ export default {
         dateLabel: '',
       },
     };
+  },
+  mounted() {
+    if (this.initialQuery) {
+      this.query = this.initialQuery;
+      if (this.autoLookup) setTimeout(() => { if (!this.loading) this.doLookup(); }, 80);
+    }
   },
   computed: {
     // Jira查询 computed

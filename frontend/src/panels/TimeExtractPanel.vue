@@ -398,6 +398,12 @@ const JQL_PRESETS = {
 
 export default {
   name: 'TimeExtractPanel',
+  props: {
+    initialTab: { type: String, default: '' },
+    prefillInput: { type: String, default: '' },
+    prefillManual: { type: String, default: '' },
+    autoLoad: { type: Boolean, default: false },
+  },
   data() {
     return {
       activeTab: 'jql',
@@ -445,6 +451,17 @@ export default {
         errorMappingFilter: 'all', problemTimeFilter: 'all', readErrorMapping: false,
       },
     };
+  },
+  mounted() {
+    if (this.initialTab) this.activeTab = this.initialTab;
+    if (this.prefillManual) {
+      this.manualBugids = this.prefillManual;
+      this.jql = '';
+    }
+    if (this.prefillInput) {
+      this.timeEdit.input = this.prefillInput;
+      if (this.autoLoad) setTimeout(() => { if (!this.timeEdit.loading) this.loadCloudTimes(); }, 80);
+    }
   },
   computed: {
     jiraFieldCount() {

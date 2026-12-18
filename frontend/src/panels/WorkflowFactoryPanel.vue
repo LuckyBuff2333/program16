@@ -68,10 +68,9 @@
                 <span class="wf-label">输入来源</span>
                 <el-select v-model="step.source" size="small" style="width:360px">
                   <el-option label="手动输入 / 本步骤配置" value="manual"></el-option>
-                  <el-option v-if="index > 0" label="上一步的结果" value="prev"></el-option>
-                  <el-option v-for="p in previousStepOptions(index)" :key="p.id" :label="'步骤 ' + p.no + '：' + p.name" :value="'step:' + p.id"></el-option>
+                  <el-option v-for="o in sourceOutputOptions(index)" :key="o.value" :label="o.label" :value="o.value"></el-option>
                 </el-select>
-                <span class="wf-hint">上一步结果中的 Jira 号 / 时间会传给本步骤</span>
+                <span class="wf-hint">选择上一步的某个输出值，自动填入本步骤的对应输入框</span>
               </div>
 
               <div class="wf-fields">
@@ -100,6 +99,14 @@
                   <el-tag type="info" size="small">共 {{ results[step.id].rows ? results[step.id].rows.length : 0 }} 条</el-tag>
                   <span class="wf-hint">{{ results[step.id].message }}</span>
                 </div>
+                <div class="wf-output-params">
+                  <span class="wf-hint">可复用输出：</span>
+                  <div v-for="o in actionOutputs(step.action)" :key="o.key" class="wf-output-param">
+                    <el-tag size="small" type="info">{{ o.label }}</el-tag>
+                    <span class="wf-output-preview">{{ outputPreview(step, o.key) }}</span>
+                    <el-button link type="primary" size="small" @click="copyOutput(step, o.key)">复制</el-button>
+                  </div>
+                </div>
                 <el-table v-if="results[step.id].rows && results[step.id].rows.length" :data="outputRows(step)" size="small" stripe border max-height="280">
                   <el-table-column v-for="col in outputColumns(step)" :key="col" :prop="col" :label="col" min-width="140" show-overflow-tooltip>
                     <template #default="{ row }">{{ formatCell(row[col]) }}</template>
@@ -116,6 +123,26 @@
           </div>
         </template>
       </div>
+
+      <div v-if="lastStep && results[lastStep.id]" class="wf-final-panel">
+        <div class="wf-final-head">
+          <strong>最后一步操作页面</strong>
+          <span class="wf-hint">流程执行完成后保留，可在下方继续操作，不会自动清空</span>
+        </div>
+        <TimeExtractPanel v-if="lastStep.action === 'time_modify_read'"
+          :key="'wf-time-modify-' + lastStep.id + '-' + lastStepKeys"
+          initial-tab="timeEdit" :prefill-input="lastStepKeys" :auto-load="true" />
+        <TimeExtractPanel v-else-if="lastStep.action === 'time_extract_manual'"
+          :key="'wf-time-extract-' + lastStep.id + '-' + lastStepKeys"
+          initial-tab="jql" :prefill-manual="lastStepKeys" :auto-load="false" />
+        <JiraLookupPanel v-else-if="jiraQueryAction(lastStep.action)"
+          :key="'wf-jira-' + lastStep.id + '-' + lastJiraQuery"
+          :initial-query="lastJiraQuery" :auto-lookup="true" />
+        <div v-else class="wf-final-fallback">
+          <el-alert type="info" :closable="false" show-icon
+            title="该步骤的输出已保留在上方；当前步骤没有独立的后续操作面板，可修改步骤或使用上方输出结果。" />
+        </div>
+      </div>
     </el-card>
   </div>
 </template>
@@ -123,6 +150,8 @@
 <script lang="ts">
 // @ts-nocheck
 import { ElMessage, ElMessageBox } from 'element-plus';
+import TimeExtractPanel from './TimeExtractPanel.vue';
+import JiraLookupPanel from './JiraLookupPanel.vue';
 
 const PROJECT = 'VCS_Info4.0_High_Platform_PATAC_Jira';
 const STORAGE_KEY = 'flow_factory_workflows_v1';
@@ -312,6 +341,7 @@ async function streamSSE(url, payload, isForm = false, onEvent = null) {
 
 export default {
   name: 'WorkflowFactoryPanel',
+  components: { TimeExtractPanel, JiraLookupPanel },
   data() {
     return {
       workflow: { name: '未命名流程', steps: [] },
@@ -335,12 +365,125 @@ export default {
       }
       return groups;
     },
+    lastStep() {
+      const steps = this.workflow.steps || [];
+      return steps.length ? steps[steps.length - 1] : null;
+    },
+    lastStepKeys() {
+      const step = this.lastStep;
+      if (!step) return '';
+      const r = this.results[step.id];
+      if (!r) return '';
+      return Array.from(new Set((r.rows || []).map(rowKey).filter(Boolean))).join(',');
+    },
+    lastJiraQuery() {
+      const step = this.lastStep;
+      if (!step) return '';
+      const r = this.results[step.id];
+      return (r && r.meta && r.meta.query) || String(step.config.query || '');
+    },
   },
   mounted() {
     try { this.savedList = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]') || []; } catch { this.savedList = []; }
   },
   methods: {
     actionMeta(value) { return ACTION_MAP[value] || ACTIONS[0]; },
+    actionOutputs(action) {
+      const meta = this.actionMeta(action);
+      if (['jira_cloud_cache', 'time_modify_read'].includes(action)) {
+        return [{ key: 'keys', label: '全部Key' }, { key: 'timeKeys', label: '有时间Key' }, { key: 'rows', label: '结果表格' }];
+      }
+      if (meta.group === 'Jira查询') {
+        return [{ key: 'keys', label: '复制所有Key' }, { key: 'rows', label: '查询结果' }];
+      }
+      if (meta.group === '时间批量提取') {
+        const outs = [{ key: 'keys', label: '全部Key' }, { key: 'hitKeys', label: '命中时间Key' }, { key: 'rows', label: '结果表格' }];
+        if (action === 'time_extract_manual') outs.splice(2, 0, { key: 'jiraFieldKeys', label: 'JIRA字段来源Key' });
+        return outs;
+      }
+      if (['batch_run', 'batch_single', 'form_exec'].includes(action)) {
+        return [{ key: 'successKeys', label: '成功Key' }, { key: 'keys', label: '全部Key' }, { key: 'rows', label: '结果表格' }];
+      }
+      return [{ key: 'keys', label: '全部Key' }, { key: 'rows', label: '结果表格' }];
+    },
+    sourceOutputOptions(index) {
+      const opts = [];
+      for (let i = 0; i < index; i++) {
+        const prev = this.workflow.steps[i];
+        for (const o of this.actionOutputs(prev.action)) {
+          opts.push({
+            label: `步骤 ${i + 1} · ${prev.name} / ${o.label}`,
+            value: `step:${prev.id}:${o.key}`,
+          });
+        }
+      }
+      return opts;
+    },
+    outputValueFor(result, key) {
+      const rows = (result && result.rows) || [];
+      const uniq = (arr) => Array.from(new Set(arr.filter(Boolean)));
+      if (key === 'rows') return rows;
+      if (key === 'keys' || key === 'selectedKeys') return uniq(rows.map(rowKey));
+      if (key === 'hitKeys' || key === 'timeKeys') return uniq(rows.filter(rowTime).map(rowKey));
+      if (key === 'jiraFieldKeys') return uniq(rows.filter(r => String(r.source || '').includes('JIRA字段')).map(rowKey));
+      if (key === 'successKeys') return uniq(rows.filter(r => r['执行结果'] === '成功' || r.status === 'success').map(rowKey));
+      return [];
+    },
+    outputValue(step, key) {
+      return this.outputValueFor(this.results[step.id], key);
+    },
+    outputPreview(step, key) {
+      const val = this.outputValue(step, key);
+      if (Array.isArray(val)) {
+        if (!val.length) return '0 条';
+        if (typeof val[0] === 'object') return `${val.length} 条`;
+        return `${val.length} 个：${val.slice(0, 3).join(', ')}${val.length > 3 ? ' ...' : ''}`;
+      }
+      if (val && typeof val === 'object') return `${Object.keys(val).length} 项`;
+      return String(val ?? '');
+    },
+    async copyOutput(step, key) {
+      const val = this.outputValue(step, key);
+      const keys = Array.isArray(val) ? Array.from(new Set(val.map(v => typeof v === 'string' ? v : rowKey(v)).filter(Boolean))) : [];
+      if (!keys.length) return ElMessage.warning('该输出没有可复制的 Jira 号');
+      try {
+        await navigator.clipboard.writeText(keys.join(','));
+        ElMessage.success(`已复制 ${keys.length} 个 Key`);
+      } catch {
+        ElMessage.error('复制失败');
+      }
+    },
+    actionInputField(action) {
+      if (action === 'jira_lookup') return 'query';
+      if (action === 'time_extract_manual') return 'bugids';
+      return 'keys';
+    },
+    resolveSourceKeys(step, index) {
+      if (!step.source || step.source === 'manual') return null;
+      const srcResult = this.sourceResult(step, index);
+      if (!srcResult) return null;
+      const ref = String(step.source);
+      const parts = ref.split(':');
+      const outKey = parts[2] || 'keys';
+      const raw = this.outputValueFor(srcResult, outKey);
+      if (Array.isArray(raw)) {
+        const keys = raw.map(v => typeof v === 'string' ? v : rowKey(v)).filter(Boolean);
+        return Array.from(new Set(keys));
+      }
+      if (raw && typeof raw === 'object') return Object.keys(raw);
+      return [];
+    },
+    applySourceToConfig(step, index) {
+      if (!step.source || step.source === 'manual') return;
+      const keys = this.resolveSourceKeys(step, index);
+      if (keys && keys.length) {
+        step.config[this.actionInputField(step.action)] = keys.join(',');
+        if (step.action === 'time_extract_manual') step.config.jql = '';
+      }
+    },
+    jiraQueryAction(action) {
+      return ['jira_lookup', 'jira_today', 'jira_yesterday', 'jira_week', 'jira_lastweek', 'jira_range', 'jira_description'].includes(action);
+    },
     previousStepOptions(index) {
       return this.workflow.steps.slice(0, index).map((s, i) => ({ id: s.id, no: i + 1, name: s.name }));
     },
@@ -426,6 +569,7 @@ export default {
           step.status = 'running';
           let result;
           try {
+            this.applySourceToConfig(step, i);
             result = await this.runStep(step, i);
           } catch (e) {
             result = { ok: false, rows: [], message: String(e?.message || e) };
@@ -445,12 +589,13 @@ export default {
     },
     sourceResult(step, index) {
       if (step.source === 'prev' && index > 0) return this.results[this.workflow.steps[index - 1].id] || null;
-      if (String(step.source || '').startsWith('step:')) return this.results[String(step.source).slice(5)] || null;
+      if (String(step.source || '').startsWith('step:')) {
+        const parts = String(step.source).split(':');
+        return this.results[parts[1]] || null;
+      }
       return null;
     },
     inputKeys(step, index, manualField = 'keys') {
-      const src = this.sourceResult(step, index);
-      if (src) return (src.rows || []).map(rowKey).filter(Boolean);
       if (manualField === 'query') return parseJiraKeys(step.config.query || '');
       if (manualField === 'bugids') return parseJiraKeys(step.config.bugids || step.config.jql || '');
       return parseJiraKeys(step.config[manualField] || '');
@@ -459,12 +604,11 @@ export default {
       const c = step.config || {};
       const action = step.action;
       if (action === 'jira_lookup') {
-        const keys = this.inputKeys(step, index, 'query');
-        const query = keys.length ? keys.join(',') : String(c.query || '').trim();
+        const query = String(c.query || '').trim();
         if (!query) throw new Error('请输入 Jira 号或 JQL');
         const body = await requestJson('/api/test/jira_lookup', { query });
         const data = body.data || {};
-        return { ok: true, rows: data.rows || [], message: body.message || `查询 ${data.rows?.length || 0} 条`, meta: { errors: data.errors || [] } };
+        return { ok: true, rows: data.rows || [], message: body.message || `查询 ${data.rows?.length || 0} 条`, meta: { errors: data.errors || [], query } };
       }
       if (action.startsWith('jira_') && ['jira_today', 'jira_yesterday', 'jira_week', 'jira_lastweek', 'jira_range', 'jira_description'].includes(action)) {
         const queries = {
@@ -484,7 +628,7 @@ export default {
         }
         const body = await requestJson('/api/test/jira_lookup', { query });
         const data = body.data || {};
-        return { ok: true, rows: data.rows || [], message: body.message || `查询 ${data.rows?.length || 0} 条`, meta: { errors: data.errors || [] } };
+        return { ok: true, rows: data.rows || [], message: body.message || `查询 ${data.rows?.length || 0} 条`, meta: { errors: data.errors || [], query } };
       }
       if (action === 'jira_table') {
         const body = await requestJson('/api/test/bitable_vcs_query', { date_from: c.date_from || '', date_to: c.date_to || '', filter_ai: !!c.filter_ai });
@@ -499,9 +643,8 @@ export default {
         return { ok: true, rows: data.rows || [], message: body.message || `读取 ${data.rows?.length || 0} 条` };
       }
       if (action === 'time_extract_manual') {
-        const src = this.sourceResult(step, index);
-        const keys = src ? (src.rows || []).map(rowKey).filter(Boolean) : parseJiraKeys(c.bugids || '');
-        const jql = src ? '' : String(c.jql || '').trim();
+        const keys = parseJiraKeys(c.bugids || '');
+        const jql = String(c.jql || '').trim();
         if (!keys.length && !jql) throw new Error('请输入 JQL 或 Jira 号，或选择上一步结果');
         const rows = [];
         let doneMsg = '';
@@ -689,6 +832,12 @@ export default {
 .wf-file-box { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
 .wf-output { margin-top: 14px; padding-top: 12px; border-top: 1px dashed #dcdfe6; }
 .wf-output-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.wf-output-params { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.wf-output-param { display: inline-flex; align-items: center; gap: 6px; }
+.wf-output-preview { color: #606266; font-size: 12px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-final-panel { margin-top: 20px; padding-top: 16px; border-top: 1px solid #ebeef5; }
+.wf-final-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.wf-final-fallback { padding: 6px 0; }
 .wf-connector { display: flex; align-items: center; gap: 8px; justify-content: center; color: #a8abb2; font-size: 12px; padding: 8px 0 4px; }
 .wf-connector-line { height: 1px; width: 64px; background: #dcdfe6; }
 @media (max-width: 720px) {
