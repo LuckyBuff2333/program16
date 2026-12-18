@@ -130,11 +130,14 @@
             </el-select>
           </div>
           <div class="wf-fields">
-            <div v-for="f in actionMeta(editingStep.action).fields" :key="f.key" class="wf-field" :class="{ 'wf-field-wide': f.type === 'textarea' || f.type === 'file' }">
+            <div v-for="f in actionMeta(editingStep.action).fields" :key="f.key" class="wf-field" :class="{ 'wf-field-wide': ['textarea', 'file', 'daterange'].includes(f.type) }">
               <span class="wf-label">{{ f.label }}</span>
               <el-input v-if="f.type === 'text'" v-model="editingStep.config[f.key]" size="small" :placeholder="f.placeholder || ''"></el-input>
               <el-input v-else-if="f.type === 'textarea'" v-model="editingStep.config[f.key]" type="textarea" :rows="f.rows || 2" :placeholder="f.placeholder || ''"></el-input>
               <el-input v-else-if="f.type === 'date'" v-model="editingStep.config[f.key]" type="date" value-format="YYYY-MM-DD" size="small" style="width:180px"></el-input>
+              <el-date-picker v-else-if="f.type === 'daterange'" v-model="editingStep.config[f.key]" type="daterange"
+                value-format="YYYY-MM-DD" range-separator="至" start-placeholder="开始日期" end-placeholder="结束日期"
+                size="small" style="width:360px" :clearable="true"></el-date-picker>
               <el-input-number v-else-if="f.type === 'number'" v-model="editingStep.config[f.key]" size="small" :min="f.min ?? 0" :max="f.max ?? 9999" controls-position="right" style="width:150px"></el-input-number>
               <el-select v-else-if="f.type === 'select'" v-model="editingStep.config[f.key]" size="small" style="width:180px">
                 <el-option v-for="o in f.options" :key="o.value" :label="o.label" :value="o.value"></el-option>
@@ -176,14 +179,14 @@ const ACTIONS = [
   { group: 'Jira查询', value: 'jira_week', label: '本周新增Bug', sourceable: false, fields: [{ key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }], defaults: { load_cloud_cache: false } },
   { group: 'Jira查询', value: 'jira_lastweek', label: '上周新增Bug', sourceable: false, fields: [{ key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }], defaults: { load_cloud_cache: false } },
   { group: 'Jira查询', value: 'jira_range', label: '时间段查询', sourceable: false,
-    fields: [{ key: 'date_from', label: '开始日期', type: 'date' }, { key: 'date_to', label: '结束日期', type: 'date' }, { key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }],
-    defaults: { date_from: '', date_to: '', load_cloud_cache: false } },
+    fields: [{ key: 'date_range', label: '时间范围', type: 'daterange' }, { key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }],
+    defaults: { date_range: [], load_cloud_cache: false } },
   { group: 'Jira查询', value: 'jira_description', label: '描述查Jira号', sourceable: false,
     fields: [{ key: 'text', label: '问题描述 / 关键字', type: 'textarea', rows: 2, placeholder: '用 summary 匹配问题描述' }, { key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }],
     defaults: { text: '', load_cloud_cache: false } },
   { group: 'Jira查询', value: 'jira_table', label: '表格查询', sourceable: false,
-    fields: [{ key: 'date_from', label: '开始日期', type: 'date' }, { key: 'date_to', label: '结束日期', type: 'date' }, { key: 'filter_ai', label: '过滤已有AI初步分析结果', type: 'checkbox' }, { key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }],
-    defaults: { date_from: '', date_to: '', filter_ai: true, load_cloud_cache: false } },
+    fields: [{ key: 'date_range', label: '时间范围', type: 'daterange' }, { key: 'filter_ai', label: '过滤已有AI初步分析结果', type: 'checkbox' }, { key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }],
+    defaults: { date_range: [], filter_ai: true, load_cloud_cache: false } },
   { group: 'Jira查询', value: 'jira_cloud_cache', label: '补充云端缓存（读取云端时间）', sourceable: true,
     fields: [{ key: 'keys', label: 'Jira号（手动输入）', type: 'textarea', rows: 2, placeholder: '不选输入来源时使用' }],
     defaults: { keys: '' } },
@@ -685,6 +688,7 @@ export default {
         const meta = this.actionMeta(s.action);
         const cfg = defaultConfig(meta);
         Object.assign(cfg, s.config || {});
+        if (!Array.isArray(cfg.date_range) && cfg.date_from && cfg.date_to) cfg.date_range = [cfg.date_from, cfg.date_to];
         s.config = cfg;
       }
       this.results = {};
@@ -773,8 +777,9 @@ export default {
         };
         let query = queries[action] || '';
         if (action === 'jira_range') {
-          if (!c.date_from || !c.date_to) throw new Error('请填写开始日期和结束日期');
-          query = `created >= "${c.date_from.replace(/-/g, '/')}" AND created < "${datePlusOne(c.date_to)}" AND issuetype = "bug" AND project = ${PROJECT}`;
+          const [dateFrom, dateTo] = Array.isArray(c.date_range) ? c.date_range : [c.date_from || '', c.date_to || ''];
+          if (!dateFrom || !dateTo) throw new Error('请选择时间范围');
+          query = `created >= "${String(dateFrom).replace(/-/g, '/')}" AND created < "${datePlusOne(dateTo)}" AND issuetype = "bug" AND project = ${PROJECT}`;
         }
         if (action === 'jira_description') {
           if (!String(c.text || '').trim()) throw new Error('请输入问题描述或关键字');
@@ -787,7 +792,8 @@ export default {
         return { ok: true, rows, message: body.message || `查询 ${data.rows?.length || 0} 条`, meta: { errors: data.errors || [], query } };
       }
       if (action === 'jira_table') {
-        const body = await requestJson('/api/test/bitable_vcs_query', { date_from: c.date_from || '', date_to: c.date_to || '', filter_ai: !!c.filter_ai });
+        const [dateFrom, dateTo] = Array.isArray(c.date_range) ? c.date_range : [c.date_from || '', c.date_to || ''];
+        const body = await requestJson('/api/test/bitable_vcs_query', { date_from: dateFrom || '', date_to: dateTo || '', filter_ai: !!c.filter_ai });
         const data = body.data || {};
         let rows = this.normalizeJiraRows(data.rows || []);
         if (c.load_cloud_cache) rows = await this.enrichCloudCache(rows);
