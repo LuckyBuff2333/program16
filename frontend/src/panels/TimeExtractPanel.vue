@@ -403,6 +403,7 @@ export default {
     prefillInput: { type: String, default: '' },
     prefillManual: { type: String, default: '' },
     autoLoad: { type: Boolean, default: false },
+    readErrorMapping: { type: Boolean, default: false },
   },
   data() {
     return {
@@ -454,6 +455,7 @@ export default {
   },
   mounted() {
     if (this.initialTab) this.activeTab = this.initialTab;
+    if (this.readErrorMapping) this.timeEdit.readErrorMapping = true;
     if (this.prefillManual) {
       this.manualBugids = this.prefillManual;
       this.jql = '';

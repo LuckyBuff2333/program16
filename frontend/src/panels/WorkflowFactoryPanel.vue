@@ -84,7 +84,8 @@
           </div>
           <TimeExtractPanel v-if="selectedResultStep.action === 'time_modify_read'"
             :key="'wf-time-modify-' + selectedResultStep.id + '-' + selectedResultStepKeys"
-            initial-tab="timeEdit" :prefill-input="selectedResultStepKeys" :auto-load="true" />
+            initial-tab="timeEdit" :prefill-input="selectedResultStepKeys" :auto-load="true"
+            :read-error-mapping="!!selectedResultStep.config.include_error_mapping" />
           <JiraLookupPanel v-else-if="jiraQueryAction(selectedResultStep.action)"
             :key="'wf-jira-' + selectedResultStep.id + '-' + selectedResultStepQuery"
             :initial-query="selectedResultStepQuery" :auto-lookup="true" />
