@@ -39,59 +39,22 @@
           <div class="wf-step-wrap">
             <el-card shadow="never" class="wf-step-card" :class="{ 'is-running': step.status === 'running', 'is-error': step.status === 'error', 'is-open': expandedResultId === step.id }">
               <div class="wf-step-head">
-                <div class="wf-step-title">
-                  <el-tag type="info" effect="dark" round>步骤 {{ index + 1 }}</el-tag>
-                  <el-input v-model="step.name" size="small" style="width:280px"></el-input>
-                  <el-tag v-if="step.status === 'running'" type="warning" size="small">运行中...</el-tag>
-                  <el-tag v-else-if="step.status === 'done'" type="success" size="small">完成</el-tag>
-                  <el-tag v-else-if="step.status === 'error'" type="danger" size="small">失败</el-tag>
-                  <el-tag v-else-if="step.status === 'skipped'" type="info" size="small">已跳过</el-tag>
+                <div class="wf-step-main">
+                  <div class="wf-step-index">{{ index + 1 }}</div>
+                  <div class="wf-step-copy">
+                    <div class="wf-step-name">{{ step.name || actionMeta(step.action).label }}</div>
+                    <div class="wf-step-desc">{{ stepSummary(step) }}</div>
+                  </div>
                 </div>
                 <div class="wf-step-actions">
-                  <el-checkbox v-model="step.showOutput" size="small" @change="onShowOutputChange(step)">允许展示输出</el-checkbox>
-                  <el-button v-if="step.showOutput && results[step.id]" size="small" type="primary" plain @click="toggleResult(step)">
-                    {{ expandedResultId === step.id ? '正在展示' : '展示内容' }}
+                  <el-tag v-if="step.status === 'running'" type="warning" size="small" effect="light">运行中</el-tag>
+                  <el-tag v-else-if="step.status === 'done'" type="success" size="small" effect="light">完成</el-tag>
+                  <el-tag v-else-if="step.status === 'error'" type="danger" size="small" effect="light">失败</el-tag>
+                  <el-tag v-else-if="step.status === 'skipped'" type="info" size="small" effect="light">已跳过</el-tag>
+                  <el-button v-if="step.showOutput && results[step.id]" size="small" type="primary" plain @click.stop="toggleResult(step)">
+                    {{ expandedResultId === step.id ? '收起' : '展示' }}
                   </el-button>
-                  <el-button size="small" text :disabled="index === 0" @click="moveStep(index, -1)">上移</el-button>
-                  <el-button size="small" text :disabled="index === workflow.steps.length - 1" @click="moveStep(index, 1)">下移</el-button>
-                  <el-button size="small" text type="danger" @click="removeStep(index)">删除</el-button>
-                </div>
-              </div>
-
-              <div class="wf-step-row">
-                <span class="wf-label">功能</span>
-                <el-select v-model="step.action" size="small" style="width:360px" @change="onActionChange(step)">
-                  <el-option-group v-for="g in actionGroups" :key="g.label" :label="g.label">
-                    <el-option v-for="a in g.actions" :key="a.value" :label="a.label" :value="a.value"></el-option>
-                  </el-option-group>
-                </el-select>
-                <el-tag size="small" type="info">{{ actionMeta(step.action).group }}</el-tag>
-              </div>
-
-              <div v-if="actionMeta(step.action).sourceable" class="wf-step-row">
-                <span class="wf-label">输入来源</span>
-                <el-select v-model="step.source" size="small" style="width:360px">
-                  <el-option label="手动输入 / 本步骤配置" value="manual"></el-option>
-                  <el-option v-for="o in sourceOutputOptions(index)" :key="o.value" :label="o.label" :value="o.value"></el-option>
-                </el-select>
-                <span class="wf-hint">选择上一步的某个输出值，自动填入本步骤的对应输入框</span>
-              </div>
-
-              <div class="wf-fields">
-                <div v-for="f in actionMeta(step.action).fields" :key="f.key" class="wf-field" :class="{ 'wf-field-wide': f.type === 'textarea' || f.type === 'file' }">
-                  <span class="wf-label">{{ f.label }}</span>
-                  <el-input v-if="f.type === 'text'" v-model="step.config[f.key]" size="small" :placeholder="f.placeholder || ''"></el-input>
-                  <el-input v-else-if="f.type === 'textarea'" v-model="step.config[f.key]" type="textarea" :rows="f.rows || 2" :placeholder="f.placeholder || ''"></el-input>
-                  <el-input v-else-if="f.type === 'date'" v-model="step.config[f.key]" type="date" value-format="YYYY-MM-DD" size="small" style="width:180px"></el-input>
-                  <el-input-number v-else-if="f.type === 'number'" v-model="step.config[f.key]" size="small" :min="f.min ?? 0" :max="f.max ?? 9999" controls-position="right" style="width:150px"></el-input-number>
-                  <el-select v-else-if="f.type === 'select'" v-model="step.config[f.key]" size="small" style="width:180px">
-                    <el-option v-for="o in f.options" :key="o.value" :label="o.label" :value="o.value"></el-option>
-                  </el-select>
-                  <el-checkbox v-else-if="f.type === 'checkbox'" v-model="step.config[f.key]" size="small"></el-checkbox>
-                  <div v-else-if="f.type === 'file'" class="wf-file-box">
-                    <input type="file" :accept="f.accept || ''" @change="onFileChange(step, f.key, $event)" />
-                    <span v-if="step.config._fileNames && step.config._fileNames[f.key]" class="wf-hint">{{ step.config._fileNames[f.key] }}</span>
-                  </div>
+                  <el-button size="small" text @click.stop="openStepEditor(step)">编辑</el-button>
                 </div>
               </div>
 
@@ -104,63 +67,99 @@
           </div>
         </template>
       </div>
-      <aside class="wf-result-side">
-        <el-card v-if="selectedResultStep" shadow="never" class="wf-result-card">
-          <template #header>
-            <div class="wf-result-title">
-              <span>输出结果</span>
-              <el-tag size="small" type="info">步骤 {{ selectedResultIndex + 1 }} · {{ selectedResultStep.name }}</el-tag>
+      <div v-if="selectedResultStep" class="wf-result-section">
+        <div class="wf-result-header">
+          <div>
+            <strong>输出结果</strong>
+            <el-tag size="small" type="info">步骤 {{ selectedResultIndex + 1 }} · {{ selectedResultStep.name }}</el-tag>
+            <span v-if="results[selectedResultStep.id]" class="wf-hint">{{ results[selectedResultStep.id].message }}</span>
+          </div>
+          <el-button size="small" text @click="expandedResultId = ''">收起结果</el-button>
+        </div>
+        <template v-if="results[selectedResultStep.id]">
+          <div class="wf-output-params">
+            <span class="wf-hint">可复用输出：</span>
+            <div v-for="o in actionOutputs(selectedResultStep.action)" :key="o.key" class="wf-output-param">
+              <el-tag size="small" type="info">{{ o.label }}</el-tag>
+              <span class="wf-output-preview">{{ outputPreview(selectedResultStep, o.key) }}</span>
+              <el-button link type="primary" size="small" @click="copyOutput(selectedResultStep, o.key)">复制</el-button>
             </div>
-          </template>
-          <template v-if="results[selectedResultStep.id]">
-            <div class="wf-output-head">
-              <el-tag v-if="results[selectedResultStep.id].ok" type="success" size="small">成功</el-tag>
-              <el-tag v-else type="danger" size="small">失败</el-tag>
-              <el-tag type="info" size="small">共 {{ results[selectedResultStep.id].rows ? results[selectedResultStep.id].rows.length : 0 }} 条</el-tag>
-              <span class="wf-hint">{{ results[selectedResultStep.id].message }}</span>
+          </div>
+          <TimeExtractPanel v-if="selectedResultStep.action === 'time_modify_read'"
+            :key="'wf-time-modify-' + selectedResultStep.id + '-' + selectedResultStepKeys"
+            initial-tab="timeEdit" :prefill-input="selectedResultStepKeys" :auto-load="true" />
+          <JiraLookupPanel v-else-if="jiraQueryAction(selectedResultStep.action)"
+            :key="'wf-jira-' + selectedResultStep.id + '-' + selectedResultStepQuery"
+            :initial-query="selectedResultStepQuery" :auto-lookup="true" />
+          <template v-else>
+            <div class="wf-result-filters">
+              <el-input v-model="resultFilter.keyword" size="small" clearable placeholder="搜索结果内容" style="width:220px"></el-input>
+              <el-select v-model="resultFilter.field" size="small" clearable placeholder="筛选字段" style="width:150px" @change="resultFilter.value = ''">
+                <el-option label="全部字段" value=""></el-option>
+                <el-option v-for="col in outputColumns(selectedResultStep)" :key="col" :label="col" :value="col"></el-option>
+              </el-select>
+              <el-input v-if="resultFilter.field" v-model="resultFilter.value" size="small" clearable placeholder="包含内容" style="width:180px"></el-input>
+              <el-tag size="small" type="info">{{ filteredResultRows(selectedResultStep).length }} / {{ results[selectedResultStep.id].rows ? results[selectedResultStep.id].rows.length : 0 }} 条</el-tag>
             </div>
-            <div class="wf-output-params">
-              <span class="wf-hint">可复用输出：</span>
-              <div v-for="o in actionOutputs(selectedResultStep.action)" :key="o.key" class="wf-output-param">
-                <el-tag size="small" type="info">{{ o.label }}</el-tag>
-                <span class="wf-output-preview">{{ outputPreview(selectedResultStep, o.key) }}</span>
-                <el-button link type="primary" size="small" @click="copyOutput(selectedResultStep, o.key)">复制</el-button>
-              </div>
-            </div>
-            <el-table v-if="results[selectedResultStep.id].rows && results[selectedResultStep.id].rows.length" :data="outputRows(selectedResultStep)" size="small" stripe border max-height="520">
+            <el-table v-if="filteredResultRows(selectedResultStep).length" :data="filteredResultRows(selectedResultStep).slice(0, 100)" size="small" stripe border max-height="520">
               <el-table-column v-for="col in outputColumns(selectedResultStep)" :key="col" :prop="col" :label="col" min-width="140" show-overflow-tooltip>
                 <template #default="{ row }">{{ formatCell(row[col]) }}</template>
               </el-table-column>
             </el-table>
-            <div v-if="results[selectedResultStep.id].rows && results[selectedResultStep.id].rows.length > 30" class="wf-hint">仅展示前 30 条，完整结果用于后续步骤传递。</div>
+            <el-empty v-else description="当前筛选条件下没有结果" :image-size="60"></el-empty>
           </template>
-          <el-empty v-else description="运行流程后在此查看该步骤结果" :image-size="70"></el-empty>
-        </el-card>
-        <el-card v-else shadow="never" class="wf-result-card wf-result-empty">
-          <el-empty description="点击左侧步骤卡片上的“展示内容”查看该步骤结果" :image-size="76"></el-empty>
-        </el-card>
-      </aside>
+        </template>
+        <el-empty v-else description="运行流程后在此查看该步骤结果" :image-size="70"></el-empty>
+      </div>
       </div>
 
-      <div v-if="lastStep && results[lastStep.id]" class="wf-final-panel">
-        <div class="wf-final-head">
-          <strong>最后一步操作页面</strong>
-          <span class="wf-hint">流程执行完成后保留，可在下方继续操作，不会自动清空</span>
-        </div>
-        <TimeExtractPanel v-if="lastStep.action === 'time_modify_read'"
-          :key="'wf-time-modify-' + lastStep.id + '-' + lastStepKeys"
-          initial-tab="timeEdit" :prefill-input="lastStepKeys" :auto-load="true" />
-        <TimeExtractPanel v-else-if="lastStep.action === 'time_extract_manual'"
-          :key="'wf-time-extract-' + lastStep.id + '-' + lastStepKeys"
-          initial-tab="jql" :prefill-manual="lastStepKeys" :auto-load="false" />
-        <JiraLookupPanel v-else-if="jiraQueryAction(lastStep.action)"
-          :key="'wf-jira-' + lastStep.id + '-' + lastJiraQuery"
-          :initial-query="lastJiraQuery" :auto-lookup="true" />
-        <div v-else class="wf-final-fallback">
-          <el-alert type="info" :closable="false" show-icon
-            title="该步骤的输出已保留在上方；当前步骤没有独立的后续操作面板，可修改步骤或使用上方输出结果。" />
-        </div>
-      </div>
+      <el-dialog v-model="editorVisible" :title="'编辑步骤 ' + (editorIndex + 1)" width="760px" destroy-on-close>
+        <template v-if="editingStep">
+          <div class="wf-editor-row">
+            <span class="wf-label">步骤名称</span>
+            <el-input v-model="editingStep.name" size="small" style="width:320px"></el-input>
+            <el-checkbox v-model="editingStep.showOutput" size="small" @change="onShowOutputChange(editingStep)">允许展示输出</el-checkbox>
+          </div>
+          <div class="wf-editor-row">
+            <span class="wf-label">功能</span>
+            <el-select v-model="editingStep.action" size="small" style="width:360px" @change="onActionChange(editingStep)">
+              <el-option-group v-for="g in actionGroups" :key="g.label" :label="g.label">
+                <el-option v-for="a in g.actions" :key="a.value" :label="a.label" :value="a.value"></el-option>
+              </el-option-group>
+            </el-select>
+          </div>
+          <div v-if="actionMeta(editingStep.action).sourceable" class="wf-editor-row">
+            <span class="wf-label">输入来源</span>
+            <el-select v-model="editingStep.source" size="small" style="width:360px">
+              <el-option label="手动输入 / 本步骤配置" value="manual"></el-option>
+              <el-option v-for="o in sourceOutputOptions(editorIndex)" :key="o.value" :label="o.label" :value="o.value"></el-option>
+            </el-select>
+          </div>
+          <div class="wf-fields">
+            <div v-for="f in actionMeta(editingStep.action).fields" :key="f.key" class="wf-field" :class="{ 'wf-field-wide': f.type === 'textarea' || f.type === 'file' }">
+              <span class="wf-label">{{ f.label }}</span>
+              <el-input v-if="f.type === 'text'" v-model="editingStep.config[f.key]" size="small" :placeholder="f.placeholder || ''"></el-input>
+              <el-input v-else-if="f.type === 'textarea'" v-model="editingStep.config[f.key]" type="textarea" :rows="f.rows || 2" :placeholder="f.placeholder || ''"></el-input>
+              <el-input v-else-if="f.type === 'date'" v-model="editingStep.config[f.key]" type="date" value-format="YYYY-MM-DD" size="small" style="width:180px"></el-input>
+              <el-input-number v-else-if="f.type === 'number'" v-model="editingStep.config[f.key]" size="small" :min="f.min ?? 0" :max="f.max ?? 9999" controls-position="right" style="width:150px"></el-input-number>
+              <el-select v-else-if="f.type === 'select'" v-model="editingStep.config[f.key]" size="small" style="width:180px">
+                <el-option v-for="o in f.options" :key="o.value" :label="o.label" :value="o.value"></el-option>
+              </el-select>
+              <el-checkbox v-else-if="f.type === 'checkbox'" v-model="editingStep.config[f.key]" size="small"></el-checkbox>
+              <div v-else-if="f.type === 'file'" class="wf-file-box">
+                <input type="file" :accept="f.accept || ''" @change="onFileChange(editingStep, f.key, $event)" />
+                <span v-if="editingStep.config._fileNames && editingStep.config._fileNames[f.key]" class="wf-hint">{{ editingStep.config._fileNames[f.key] }}</span>
+              </div>
+            </div>
+          </div>
+        </template>
+        <template #footer>
+          <el-button size="small" :disabled="editorIndex <= 0" @click="moveEditingStep(-1)">上移</el-button>
+          <el-button size="small" :disabled="editorIndex >= workflow.steps.length - 1" @click="moveEditingStep(1)">下移</el-button>
+          <el-button size="small" type="danger" @click="removeEditingStep">删除步骤</el-button>
+          <el-button size="small" type="primary" @click="editorVisible = false">完成</el-button>
+        </template>
+      </el-dialog>
     </el-card>
   </div>
 </template>
@@ -176,21 +175,21 @@ const STORAGE_KEY = 'flow_factory_workflows_v1';
 
 const ACTIONS = [
   { group: 'Jira查询', value: 'jira_lookup', label: 'Jira查询（JQL / Jira号）', sourceable: true,
-    fields: [{ key: 'query', label: 'Jira号或JQL', type: 'textarea', rows: 2, placeholder: '多个 Jira 号用逗号/空格/换行分隔，或输入 JQL' }],
-    defaults: { query: '' } },
-  { group: 'Jira查询', value: 'jira_today', label: '今日新增Bug', sourceable: false, fields: [], defaults: {} },
-  { group: 'Jira查询', value: 'jira_yesterday', label: '昨日新增Bug', sourceable: false, fields: [], defaults: {} },
-  { group: 'Jira查询', value: 'jira_week', label: '本周新增Bug', sourceable: false, fields: [], defaults: {} },
-  { group: 'Jira查询', value: 'jira_lastweek', label: '上周新增Bug', sourceable: false, fields: [], defaults: {} },
+    fields: [{ key: 'query', label: 'Jira号或JQL', type: 'textarea', rows: 2, placeholder: '多个 Jira 号用逗号/空格/换行分隔，或输入 JQL' }, { key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }],
+    defaults: { query: '', load_cloud_cache: false } },
+  { group: 'Jira查询', value: 'jira_today', label: '今日新增Bug', sourceable: false, fields: [{ key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }], defaults: { load_cloud_cache: false } },
+  { group: 'Jira查询', value: 'jira_yesterday', label: '昨日新增Bug', sourceable: false, fields: [{ key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }], defaults: { load_cloud_cache: false } },
+  { group: 'Jira查询', value: 'jira_week', label: '本周新增Bug', sourceable: false, fields: [{ key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }], defaults: { load_cloud_cache: false } },
+  { group: 'Jira查询', value: 'jira_lastweek', label: '上周新增Bug', sourceable: false, fields: [{ key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }], defaults: { load_cloud_cache: false } },
   { group: 'Jira查询', value: 'jira_range', label: '时间段查询', sourceable: false,
-    fields: [{ key: 'date_from', label: '开始日期', type: 'date' }, { key: 'date_to', label: '结束日期', type: 'date' }],
-    defaults: { date_from: '', date_to: '' } },
+    fields: [{ key: 'date_from', label: '开始日期', type: 'date' }, { key: 'date_to', label: '结束日期', type: 'date' }, { key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }],
+    defaults: { date_from: '', date_to: '', load_cloud_cache: false } },
   { group: 'Jira查询', value: 'jira_description', label: '描述查Jira号', sourceable: false,
-    fields: [{ key: 'text', label: '问题描述 / 关键字', type: 'textarea', rows: 2, placeholder: '用 summary 匹配问题描述' }],
-    defaults: { text: '' } },
+    fields: [{ key: 'text', label: '问题描述 / 关键字', type: 'textarea', rows: 2, placeholder: '用 summary 匹配问题描述' }, { key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }],
+    defaults: { text: '', load_cloud_cache: false } },
   { group: 'Jira查询', value: 'jira_table', label: '表格查询', sourceable: false,
-    fields: [{ key: 'date_from', label: '开始日期', type: 'date' }, { key: 'date_to', label: '结束日期', type: 'date' }, { key: 'filter_ai', label: '过滤已有AI初步分析结果', type: 'checkbox' }],
-    defaults: { date_from: '', date_to: '', filter_ai: true } },
+    fields: [{ key: 'date_from', label: '开始日期', type: 'date' }, { key: 'date_to', label: '结束日期', type: 'date' }, { key: 'filter_ai', label: '过滤已有AI初步分析结果', type: 'checkbox' }, { key: 'load_cloud_cache', label: '补充云端缓存', type: 'checkbox' }],
+    defaults: { date_from: '', date_to: '', filter_ai: true, load_cloud_cache: false } },
   { group: 'Jira查询', value: 'jira_cloud_cache', label: '补充云端缓存（读取云端时间）', sourceable: true,
     fields: [{ key: 'keys', label: 'Jira号（手动输入）', type: 'textarea', rows: 2, placeholder: '不选输入来源时使用' }],
     defaults: { keys: '' } },
@@ -293,7 +292,7 @@ function rowKey(row) {
 }
 
 function rowTime(row) {
-  return String(row && (row.time || row['问题发生时间'] || row.trigger_time || row.exec_time) || '').trim();
+  return String(row && (row.time || row.current_time || row['问题发生时间'] || row.trigger_time || row.exec_time) || '').trim();
 }
 
 async function requestJson(url, payload = {}, isForm = false) {
@@ -372,6 +371,10 @@ export default {
       savedId: '',
       stepSeq: 1,
       expandedResultId: '',
+      editorVisible: false,
+      editingStep: null,
+      editorIndex: 0,
+      resultFilter: { keyword: '', field: '', value: '' },
     };
   },
   computed: {
@@ -395,6 +398,18 @@ export default {
     selectedResultIndex() {
       return (this.workflow.steps || []).findIndex(s => s.id === this.expandedResultId);
     },
+    selectedResultStepKeys() {
+      const step = this.selectedResultStep;
+      if (!step) return '';
+      const r = this.results[step.id];
+      return Array.from(new Set(((r && r.rows) || []).map(rowKey).filter(Boolean))).join(',');
+    },
+    selectedResultStepQuery() {
+      const step = this.selectedResultStep;
+      if (!step) return '';
+      const r = this.results[step.id];
+      return (r && r.meta && r.meta.query) || String(step.config.query || '');
+    },
     lastStepKeys() {
       const step = this.lastStep;
       if (!step) return '';
@@ -414,13 +429,60 @@ export default {
   },
   methods: {
     actionMeta(value) { return ACTION_MAP[value] || ACTIONS[0]; },
+    stepSummary(step) {
+      const meta = this.actionMeta(step.action);
+      let sourceText = '手动输入';
+      if (step.source && step.source !== 'manual') {
+        const index = this.workflow.steps.indexOf(step);
+        const opt = this.sourceOutputOptions(index).find(o => o.value === step.source);
+        sourceText = opt ? opt.label.replace(/^步骤 \d+ · /, '') : '复用上游输出';
+      }
+      return `${meta.group} · ${sourceText}`;
+    },
+    openStepEditor(step) {
+      this.editingStep = step;
+      this.editorIndex = this.workflow.steps.indexOf(step);
+      this.editorVisible = true;
+    },
+    moveEditingStep(delta) {
+      const idx = this.workflow.steps.indexOf(this.editingStep);
+      if (idx < 0) return;
+      this.moveStep(idx, delta);
+      this.editorIndex = this.workflow.steps.indexOf(this.editingStep);
+    },
+    async removeEditingStep() {
+      const idx = this.workflow.steps.indexOf(this.editingStep);
+      if (idx < 0) return;
+      await this.removeStep(idx);
+      this.editorIndex = this.workflow.steps.indexOf(this.editingStep);
+      if (this.editorIndex < 0) this.editorVisible = false;
+    },
+    filteredResultRows(step) {
+      const rows = (this.results[step.id] && this.results[step.id].rows) || [];
+      const keyword = String(this.resultFilter.keyword || '').trim().toLowerCase();
+      const field = this.resultFilter.field || '';
+      const value = String(this.resultFilter.value || '').trim().toLowerCase();
+      return rows.filter((row) => {
+        if (keyword && !Object.values(row || {}).some(v => String(v ?? '').toLowerCase().includes(keyword))) return false;
+        if (field && value && !String(row?.[field] ?? '').toLowerCase().includes(value)) return false;
+        return true;
+      });
+    },
     actionOutputs(action) {
       const meta = this.actionMeta(action);
       if (['jira_cloud_cache', 'time_modify_read'].includes(action)) {
         return [{ key: 'keys', label: '全部Key' }, { key: 'timeKeys', label: '有时间Key' }, { key: 'rows', label: '结果表格' }];
       }
       if (meta.group === 'Jira查询') {
-        return [{ key: 'keys', label: '复制所有Key' }, { key: 'rows', label: '查询结果' }];
+        return [
+          { key: 'keys', label: '复制所有Key' },
+          { key: 'pendingKeys', label: '待执行Key' },
+          { key: 'pendingCachedKeys', label: '待执行有缓存Key' },
+          { key: 'pendingUncachedKeys', label: '待执行无缓存Key' },
+          { key: 'cachedKeys', label: '有缓存Key' },
+          { key: 'analyzedKeys', label: '已分析Key' },
+          { key: 'rows', label: '查询结果' },
+        ];
       }
       if (meta.group === '时间批量提取') {
         const outs = [{ key: 'keys', label: '全部Key' }, { key: 'hitKeys', label: '命中时间Key' }, { key: 'rows', label: '结果表格' }];
@@ -450,6 +512,11 @@ export default {
       const uniq = (arr) => Array.from(new Set(arr.filter(Boolean)));
       if (key === 'rows') return rows;
       if (key === 'keys' || key === 'selectedKeys') return uniq(rows.map(rowKey));
+      if (key === 'pendingKeys') return uniq(rows.filter(r => !r.has_ai_preliminary).map(rowKey));
+      if (key === 'pendingCachedKeys') return uniq(rows.filter(r => !r.has_ai_preliminary && r.has_cloud_cache).map(rowKey));
+      if (key === 'pendingUncachedKeys') return uniq(rows.filter(r => !r.has_ai_preliminary && !r.has_cloud_cache).map(rowKey));
+      if (key === 'cachedKeys') return uniq(rows.filter(r => r.has_cloud_cache).map(rowKey));
+      if (key === 'analyzedKeys') return uniq(rows.filter(r => r.has_ai_preliminary).map(rowKey));
       if (key === 'hitKeys' || key === 'timeKeys') return uniq(rows.filter(rowTime).map(rowKey));
       if (key === 'jiraFieldKeys') return uniq(rows.filter(r => String(r.source || '').includes('JIRA字段')).map(rowKey));
       if (key === 'successKeys') return uniq(rows.filter(r => r['执行结果'] === '成功' || r.status === 'success').map(rowKey));
@@ -537,7 +604,12 @@ export default {
       [arr[index], arr[to]] = [arr[to], arr[index]];
     },
     toggleResult(step) {
-      this.expandedResultId = this.expandedResultId === step.id ? '' : step.id;
+      if (this.expandedResultId === step.id) {
+        this.expandedResultId = '';
+      } else {
+        this.expandedResultId = step.id;
+        this.resultFilter = { keyword: '', field: '', value: '' };
+      }
     },
     onShowOutputChange(step) {
       if (!step.showOutput && this.expandedResultId === step.id) this.expandedResultId = '';
@@ -602,6 +674,7 @@ export default {
       this.stopRequested = false;
       this.results = {};
       this.expandedResultId = '';
+      this.resultFilter = { keyword: '', field: '', value: '' };
       WORKFLOW_ABORT = new AbortController();
       try {
         for (let i = 0; i < this.workflow.steps.length; i++) {
@@ -642,6 +715,21 @@ export default {
       if (manualField === 'bugids') return parseJiraKeys(step.config.bugids || step.config.jql || '');
       return parseJiraKeys(step.config[manualField] || '');
     },
+    normalizeJiraRows(rows) {
+      return (rows || []).map((r) => ({
+        ...r,
+        has_ai_preliminary: r.has_ai_preliminary !== undefined
+          ? r.has_ai_preliminary
+          : !!(r['AI初步分析结果'] && r['AI初步分析结果'] !== '-'),
+      }));
+    },
+    async enrichCloudCache(rows) {
+      const keys = Array.from(new Set((rows || []).map(rowKey).filter(Boolean)));
+      if (!keys.length) return rows;
+      const body = await requestJson('/api/trigger_time/batch_read', { bugids: keys, cache_only: true, include_error_mapping: false });
+      const cached = new Set(((body.data && body.data.rows) || []).filter(r => r.current_time).map(r => String(r.bugid || '').trim()));
+      return (rows || []).map(r => ({ ...r, has_cloud_cache: cached.has(rowKey(r)) }));
+    },
     async runStep(step, index) {
       const c = step.config || {};
       const action = step.action;
@@ -650,7 +738,9 @@ export default {
         if (!query) throw new Error('请输入 Jira 号或 JQL');
         const body = await requestJson('/api/test/jira_lookup', { query });
         const data = body.data || {};
-        return { ok: true, rows: data.rows || [], message: body.message || `查询 ${data.rows?.length || 0} 条`, meta: { errors: data.errors || [], query } };
+        let rows = this.normalizeJiraRows(data.rows || []);
+        if (c.load_cloud_cache) rows = await this.enrichCloudCache(rows);
+        return { ok: true, rows, message: body.message || `查询 ${data.rows?.length || 0} 条`, meta: { errors: data.errors || [], query } };
       }
       if (action.startsWith('jira_') && ['jira_today', 'jira_yesterday', 'jira_week', 'jira_lastweek', 'jira_range', 'jira_description'].includes(action)) {
         const queries = {
@@ -670,12 +760,16 @@ export default {
         }
         const body = await requestJson('/api/test/jira_lookup', { query });
         const data = body.data || {};
-        return { ok: true, rows: data.rows || [], message: body.message || `查询 ${data.rows?.length || 0} 条`, meta: { errors: data.errors || [], query } };
+        let rows = this.normalizeJiraRows(data.rows || []);
+        if (c.load_cloud_cache) rows = await this.enrichCloudCache(rows);
+        return { ok: true, rows, message: body.message || `查询 ${data.rows?.length || 0} 条`, meta: { errors: data.errors || [], query } };
       }
       if (action === 'jira_table') {
         const body = await requestJson('/api/test/bitable_vcs_query', { date_from: c.date_from || '', date_to: c.date_to || '', filter_ai: !!c.filter_ai });
         const data = body.data || {};
-        return { ok: true, rows: data.rows || [], message: body.message || `查询 ${data.rows?.length || 0} 条` };
+        let rows = this.normalizeJiraRows(data.rows || []);
+        if (c.load_cloud_cache) rows = await this.enrichCloudCache(rows);
+        return { ok: true, rows, message: body.message || `查询 ${data.rows?.length || 0} 条` };
       }
       if (action === 'jira_cloud_cache' || action === 'time_modify_read') {
         const keys = this.inputKeys(step, index, 'keys');
@@ -857,9 +951,8 @@ export default {
 .wf-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .wf-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 16px; padding-top: 14px; border-top: 1px solid #ebeef5; }
 .wf-toolbar-right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
-.wf-workspace { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; margin-top: 16px; }
-.wf-canvas { flex: 1 1 520px; min-width: 0; }
-.wf-result-side { flex: 1 1 360px; max-width: 460px; position: sticky; top: 12px; min-width: 0; }
+.wf-workspace { display: block; margin-top: 16px; }
+.wf-canvas { min-width: 0; }
 .wf-result-card { border-radius: 12px; border-color: #dfe7f1; }
 .wf-result-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-weight: 700; color: #303133; }
 .wf-result-empty { min-height: 180px; }
@@ -872,6 +965,12 @@ export default {
 .wf-step-card.is-running { border-color: #e6a23c; box-shadow: 0 0 0 2px rgba(230,162,60,.10); }
 .wf-step-card.is-error { border-color: #f56c6c; }
 .wf-step-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.wf-step-main { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.wf-step-index { width: 34px; height: 34px; flex: 0 0 34px; display: grid; place-items: center; border-radius: 10px; color: #fff; font-weight: 800; font-size: 13px; background: linear-gradient(145deg, #5b91ff, #2f6fed); box-shadow: 0 5px 14px rgba(47,111,237,.24); }
+.wf-step-copy { min-width: 0; }
+.wf-step-name { color: #1f2d3d; font-weight: 700; font-size: 15px; line-height: 1.4; }
+.wf-step-desc { margin-top: 3px; color: #909399; font-size: 12px; line-height: 1.4; }
+.wf-step-card :deep(.el-card__body) { padding: 14px 16px; }
 .wf-step-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .wf-step-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .wf-step-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
@@ -890,6 +989,11 @@ export default {
 .wf-final-panel { margin-top: 20px; padding-top: 16px; border-top: 1px solid #ebeef5; }
 .wf-final-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
 .wf-final-fallback { padding: 6px 0; }
+.wf-result-section { margin-top: 20px; padding: 16px; border: 1px solid #dfe8f5; border-radius: 12px; background: #fff; box-shadow: 0 8px 24px rgba(31, 67, 122, .05); }
+.wf-result-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.wf-result-header > div { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.wf-result-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 4px 0 12px; }
+.wf-editor-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
 .wf-connector { display: flex; align-items: center; gap: 8px; justify-content: center; color: #a8abb2; font-size: 12px; padding: 8px 0 6px; }
 .wf-connector span { animation: wf-arrow 1.8s ease-in-out infinite; }
 .wf-connector-line { height: 1px; width: 72px; background: linear-gradient(90deg, transparent, #c9daf3); }
