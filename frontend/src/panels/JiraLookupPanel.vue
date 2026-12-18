@@ -166,6 +166,10 @@ export default {
   props: {
     initialQuery: { type: String, default: '' },
     autoLookup: { type: Boolean, default: false },
+    initialRows: { type: Array, default: () => [] },
+    initialErrors: { type: Array, default: () => [] },
+    initialMode: { type: String, default: '' },
+    initialFilterAiPreliminary: { type: Boolean, default: true },
   },
   data() {
     return {
@@ -204,6 +208,15 @@ export default {
     };
   },
   mounted() {
+    if (this.initialRows && this.initialRows.length) {
+      this.query = this.initialQuery || '';
+      this.rows = this.initialRows.map((r: any) => ({ ...r }));
+      this.errors = (this.initialErrors || []).map((e: any) => ({ ...e }));
+      this.mode = this.initialMode || 'keys';
+      this.filterAiPreliminary = this.initialFilterAiPreliminary;
+      this.queried = true;
+      return;
+    }
     if (this.initialQuery) {
       this.query = this.initialQuery;
       if (this.autoLookup) setTimeout(() => { if (!this.loading) this.doLookup(); }, 80);

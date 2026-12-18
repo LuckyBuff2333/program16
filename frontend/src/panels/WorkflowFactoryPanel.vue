@@ -59,6 +59,55 @@
               </div>
 
             </el-card>
+            <div v-if="expandedResultId === step.id" class="wf-result-section">
+              <div class="wf-result-header">
+                <div>
+                  <strong>输出结果</strong>
+                  <el-tag size="small" type="info">步骤 {{ index + 1 }} · {{ step.name }}</el-tag>
+                  <span v-if="results[step.id]" class="wf-hint">{{ results[step.id].message }}</span>
+                </div>
+                <el-button size="small" text @click="expandedResultId = ''">收起结果</el-button>
+              </div>
+              <template v-if="results[step.id]">
+                <div class="wf-output-params">
+                  <span class="wf-hint">可复用输出：</span>
+                  <div v-for="o in actionOutputs(step.action)" :key="o.key" class="wf-output-param">
+                    <el-tag size="small" type="info">{{ o.label }}</el-tag>
+                    <span class="wf-output-preview">{{ outputPreview(step, o.key) }}</span>
+                    <el-button link type="primary" size="small" @click="copyOutput(step, o.key)">复制</el-button>
+                  </div>
+                </div>
+                <TimeExtractPanel v-if="step.action === 'time_modify_read'"
+                  :key="'wf-time-modify-' + step.id + '-' + stepResultKeys(step)"
+                  initial-tab="timeEdit" :prefill-input="stepResultKeys(step)" :auto-load="false"
+                  :initial-time-rows="results[step.id].rows || []"
+                  :read-error-mapping="!!step.config.include_error_mapping" />
+                <JiraLookupPanel v-else-if="jiraQueryAction(step.action)"
+                  :key="'wf-jira-' + step.id + '-' + stepResultQuery(step)"
+                  :initial-query="stepResultQuery(step)" :initial-rows="results[step.id].rows || []"
+                  :initial-errors="(results[step.id].meta && results[step.id].meta.errors) || []"
+                  :initial-mode="results[step.id].meta && results[step.id].meta.mode || ''"
+                  :initial-filter-ai-preliminary="false" :auto-lookup="false" />
+                <template v-else>
+                  <div class="wf-result-filters">
+                    <el-input v-model="resultFilter.keyword" size="small" clearable placeholder="搜索结果内容" style="width:220px"></el-input>
+                    <el-select v-model="resultFilter.field" size="small" clearable placeholder="筛选字段" style="width:150px" @change="resultFilter.value = ''">
+                      <el-option label="全部字段" value=""></el-option>
+                      <el-option v-for="col in outputColumns(step)" :key="col" :label="col" :value="col"></el-option>
+                    </el-select>
+                    <el-input v-if="resultFilter.field" v-model="resultFilter.value" size="small" clearable placeholder="包含内容" style="width:180px"></el-input>
+                    <el-tag size="small" type="info">{{ filteredResultRows(step).length }} / {{ results[step.id].rows ? results[step.id].rows.length : 0 }} 条</el-tag>
+                  </div>
+                  <el-table v-if="filteredResultRows(step).length" :data="filteredResultRows(step).slice(0, 100)" size="small" stripe border max-height="520">
+                    <el-table-column v-for="col in outputColumns(step)" :key="col" :prop="col" :label="col" min-width="140" show-overflow-tooltip>
+                      <template #default="{ row }">{{ formatCell(row[col]) }}</template>
+                    </el-table-column>
+                  </el-table>
+                  <el-empty v-else description="当前筛选条件下没有结果" :image-size="60"></el-empty>
+                </template>
+              </template>
+              <el-empty v-else description="运行流程后在此查看该步骤结果" :image-size="70"></el-empty>
+            </div>
           </div>
           <div v-if="index < workflow.steps.length - 1" class="wf-connector">
             <div class="wf-connector-line"></div>
@@ -66,51 +115,6 @@
             <div class="wf-connector-line"></div>
           </div>
         </template>
-      </div>
-      <div v-if="selectedResultStep" class="wf-result-section">
-        <div class="wf-result-header">
-          <div>
-            <strong>输出结果</strong>
-            <el-tag size="small" type="info">步骤 {{ selectedResultIndex + 1 }} · {{ selectedResultStep.name }}</el-tag>
-            <span v-if="results[selectedResultStep.id]" class="wf-hint">{{ results[selectedResultStep.id].message }}</span>
-          </div>
-          <el-button size="small" text @click="expandedResultId = ''">收起结果</el-button>
-        </div>
-        <template v-if="results[selectedResultStep.id]">
-          <div class="wf-output-params">
-            <span class="wf-hint">可复用输出：</span>
-            <div v-for="o in actionOutputs(selectedResultStep.action)" :key="o.key" class="wf-output-param">
-              <el-tag size="small" type="info">{{ o.label }}</el-tag>
-              <span class="wf-output-preview">{{ outputPreview(selectedResultStep, o.key) }}</span>
-              <el-button link type="primary" size="small" @click="copyOutput(selectedResultStep, o.key)">复制</el-button>
-            </div>
-          </div>
-          <TimeExtractPanel v-if="selectedResultStep.action === 'time_modify_read'"
-            :key="'wf-time-modify-' + selectedResultStep.id + '-' + selectedResultStepKeys"
-            initial-tab="timeEdit" :prefill-input="selectedResultStepKeys" :auto-load="true"
-            :read-error-mapping="!!selectedResultStep.config.include_error_mapping" />
-          <JiraLookupPanel v-else-if="jiraQueryAction(selectedResultStep.action)"
-            :key="'wf-jira-' + selectedResultStep.id + '-' + selectedResultStepQuery"
-            :initial-query="selectedResultStepQuery" :auto-lookup="true" />
-          <template v-else>
-            <div class="wf-result-filters">
-              <el-input v-model="resultFilter.keyword" size="small" clearable placeholder="搜索结果内容" style="width:220px"></el-input>
-              <el-select v-model="resultFilter.field" size="small" clearable placeholder="筛选字段" style="width:150px" @change="resultFilter.value = ''">
-                <el-option label="全部字段" value=""></el-option>
-                <el-option v-for="col in outputColumns(selectedResultStep)" :key="col" :label="col" :value="col"></el-option>
-              </el-select>
-              <el-input v-if="resultFilter.field" v-model="resultFilter.value" size="small" clearable placeholder="包含内容" style="width:180px"></el-input>
-              <el-tag size="small" type="info">{{ filteredResultRows(selectedResultStep).length }} / {{ results[selectedResultStep.id].rows ? results[selectedResultStep.id].rows.length : 0 }} 条</el-tag>
-            </div>
-            <el-table v-if="filteredResultRows(selectedResultStep).length" :data="filteredResultRows(selectedResultStep).slice(0, 100)" size="small" stripe border max-height="520">
-              <el-table-column v-for="col in outputColumns(selectedResultStep)" :key="col" :prop="col" :label="col" min-width="140" show-overflow-tooltip>
-                <template #default="{ row }">{{ formatCell(row[col]) }}</template>
-              </el-table-column>
-            </el-table>
-            <el-empty v-else description="当前筛选条件下没有结果" :image-size="60"></el-empty>
-          </template>
-        </template>
-        <el-empty v-else description="运行流程后在此查看该步骤结果" :image-size="70"></el-empty>
       </div>
       </div>
 
@@ -499,6 +503,14 @@ export default {
         if (field && value && !String(row?.[field] ?? '').toLowerCase().includes(value)) return false;
         return true;
       });
+    },
+    stepResultKeys(step) {
+      const r = this.results[step.id];
+      return Array.from(new Set(((r && r.rows) || []).map(rowKey).filter(Boolean))).join(',');
+    },
+    stepResultQuery(step) {
+      const r = this.results[step.id];
+      return (r && r.meta && r.meta.query) || String(step.config.query || '');
     },
     actionOutputs(action) {
       const meta = this.actionMeta(action);

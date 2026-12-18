@@ -404,6 +404,7 @@ export default {
     prefillManual: { type: String, default: '' },
     autoLoad: { type: Boolean, default: false },
     readErrorMapping: { type: Boolean, default: false },
+    initialTimeRows: { type: Array, default: () => [] },
   },
   data() {
     return {
@@ -459,6 +460,18 @@ export default {
     if (this.prefillManual) {
       this.manualBugids = this.prefillManual;
       this.jql = '';
+    }
+    if (Array.isArray(this.initialTimeRows) && this.initialTimeRows.length) {
+      this.timeEdit.rows = this.initialTimeRows.map((r: any) => ({
+        bugid: r.bugid || r['jira号'] || r.key || '',
+        current_time: r.current_time || '',
+        new_time: r.new_time !== undefined ? r.new_time : (r.current_time || ''),
+        vcs_time: r.vcs_time !== undefined ? r.vcs_time : (r.current_time || ''),
+        error_mapping: r.error_mapping || '',
+        analysis_problem_time: r.analysis_problem_time || '',
+      }));
+      this.timeEdit.input = this.prefillInput || this.timeEdit.rows.map((r: any) => r.bugid).join(',');
+      return;
     }
     if (this.prefillInput) {
       this.timeEdit.input = this.prefillInput;
