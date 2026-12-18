@@ -17,11 +17,8 @@
       </div>
 
       <div class="wf-toolbar">
-        <el-select v-model="actionPick" size="small" filterable placeholder="选择要添加的功能" style="width:360px">
-          <el-option-group v-for="g in actionGroups" :key="g.label" :label="g.label">
-            <el-option v-for="a in g.actions" :key="a.value" :label="a.label" :value="a.value"></el-option>
-          </el-option-group>
-        </el-select>
+        <el-cascader v-model="actionPick" :options="actionTree" :props="{ emitPath: false, expandTrigger: 'hover' }"
+          filterable clearable size="small" placeholder="选择功能（页面 → 子页面 → 功能）" style="width:360px"></el-cascader>
         <el-button size="small" type="primary" @click="addStep">＋ 添加步骤</el-button>
         <div class="wf-toolbar-right">
           <el-checkbox v-model="continueOnError" size="small">失败后继续</el-checkbox>
@@ -122,11 +119,8 @@
           </div>
           <div class="wf-editor-row">
             <span class="wf-label">功能</span>
-            <el-select v-model="editingStep.action" size="small" style="width:360px" @change="onActionChange(editingStep)">
-              <el-option-group v-for="g in actionGroups" :key="g.label" :label="g.label">
-                <el-option v-for="a in g.actions" :key="a.value" :label="a.label" :value="a.value"></el-option>
-              </el-option-group>
-            </el-select>
+            <el-cascader v-model="editingStep.action" :options="actionTree" :props="{ emitPath: false, expandTrigger: 'hover' }"
+              filterable clearable size="small" style="width:360px" @change="onActionChange(editingStep)"></el-cascader>
           </div>
           <div v-if="actionMeta(editingStep.action).sourceable" class="wf-editor-row">
             <span class="wf-label">输入来源</span>
@@ -378,6 +372,19 @@ export default {
     };
   },
   computed: {
+    actionTree() {
+      const pages = [];
+      for (const a of ACTIONS) {
+        const pageLabel = this.actionPage(a.value);
+        const subLabel = this.actionSubpage(a.value);
+        let page = pages.find(p => p.label === pageLabel);
+        if (!page) { page = { value: pageLabel, label: pageLabel, children: [] }; pages.push(page); }
+        let sub = page.children.find(s => s.label === subLabel);
+        if (!sub) { sub = { value: `${pageLabel}-${subLabel}`, label: subLabel, children: [] }; page.children.push(sub); }
+        sub.children.push({ value: a.value, label: a.label });
+      }
+      return pages;
+    },
     actionGroups() {
       const groups = [];
       for (const a of ACTIONS) {
@@ -429,6 +436,21 @@ export default {
   },
   methods: {
     actionMeta(value) { return ACTION_MAP[value] || ACTIONS[0]; },
+    actionPage(action) {
+      const meta = this.actionMeta(action);
+      return meta.group;
+    },
+    actionSubpage(action) {
+      if (action === 'jira_table') return '表格查询';
+      if (['time_extract_manual'].includes(action)) return 'JQL / 手动提取';
+      if (action === 'time_extract_table') return '表格提取';
+      if (action === 'time_extract_link') return '链接提取';
+      if (action === 'time_modify_read') return '时间修改';
+      if (['batch_search', 'batch_filter', 'batch_sample', 'batch_run'].includes(action)) return '批量执行';
+      if (action === 'batch_single') return '单个执行';
+      if (['form_upload', 'form_exec'].includes(action)) return '表单执行';
+      return 'Jira查询';
+    },
     stepSummary(step) {
       const meta = this.actionMeta(step.action);
       let sourceText = '手动输入';
