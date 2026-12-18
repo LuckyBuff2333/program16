@@ -241,6 +241,12 @@ _TIMESTAMP_SHORT_RE = re.compile(r"(?<!\d)(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})(?:\.
 _TIMESTAMP_SLASH_RE = re.compile(r"(\d{4}/\d{1,2}/\d{1,2}\s+\d{2}[:.]\d{2}(?::\d{2})?)")
 # 点分隔日期格式：YYYY.M.D HH:MM 或 YYYY.M.DD HH:MM:SS（月/日支持单位数，如 2026.8.28 14:50）
 _TIMESTAMP_DOT_RE = re.compile(r"(\d{4}\.\d{1,2}\.\d{1,2}\s+\d{2}:\d{2}(?::\d{2})?)")
+# 时分在前、日期在后格式：HH:MM(:SS) YYYY[-/.]M[-/.]D（如 "15:14 2026/12/17"、"15：14 2026/12/17"）
+_TIMESTAMP_TIME_FIRST_RE = re.compile(
+    r"(\d{1,2}:\d{2}(?::\d{2})?)"      # 组1：时分（秒可选）
+    r"[\s,，、]+"                        # 分隔符：空白/逗号/顿号（至少一个）
+    r"(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})"  # 组2：日期 YYYY[-/.]M[-/.]D
+)
 # ISO 8601 格式：YYYY-MM-DDTHH:MM:SS（可带毫秒和时区，捕获时区用于转换）
 _TIMESTAMP_ISO_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?([+\-]\d{2}:\d{2})?(Z?)")
 # UTC+8 时区偏移量（用于将 UTC 时间转换为本地时间）
@@ -285,7 +291,8 @@ def _parse_datetime_string(text: str) -> tuple:
     """尝试多种格式解析日期时间字符串，返回 (标准化时间字符串, datetime) 或 None
 
     支持格式：YYYY-MM-DD HH:MM:SS, YYYY/MM/DD HH:MM, YYYY/MM/DD HH:MM:SS,
-               YYYY-MM-DDTHH:MM:SS, YYYY-MM-DD HH:MM
+               YYYY-MM-DDTHH:MM:SS, YYYY-MM-DD HH:MM,
+               HH:MM(:SS) YYYY[-/.]M[-/.]D（时分在前、日期在后）
     """
     text = _normalize_datetime_text(text.strip())
     # 兼容 2026/10/28 16.29 这种“点分”时分
@@ -321,6 +328,18 @@ def _parse_datetime_string(text: str) -> tuple:
                     return (ts.strftime("%Y-%m-%d %H:%M:%S"), ts)
             except ValueError:
                 continue
+    # 正则提取「时分在前、日期在后」格式 HH:MM(:SS) YYYY[-/.]M[-/.]D
+    m = _TIMESTAMP_TIME_FIRST_RE.search(text)
+    if m:
+        dm = re.match(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", m.group(2))
+        tm = re.match(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", m.group(1))
+        if dm and tm:
+            y, mo, d = int(dm.group(1)), int(dm.group(2)), int(dm.group(3))
+            h, mi = int(tm.group(1)), int(tm.group(2))
+            s = int(tm.group(3) or 0)
+            if h <= 23 and mi <= 59 and s <= 59 and _is_valid_date(y, mo, d):
+                ts = datetime(y, mo, d, h, mi, s)
+                return (ts.strftime("%Y-%m-%d %H:%M:%S"), ts)
     return None
 
 
@@ -923,7 +942,8 @@ def extract_median_time_from_attachments(issue: dict) -> str:
 def _extract_times_from_text(text: str, year: str = "", date_str: str = "") -> list:
     """从文本中提取时间，返回 [(time_str, datetime), ...]
 
-    支持格式：YYYY-MM-DD HH:MM:SS, MM-DD HH:MM:SS, YYYY/MM/DD HH:MM(:SS), ISO 8601
+    支持格式：YYYY-MM-DD HH:MM:SS, MM-DD HH:MM:SS, YYYY/MM/DD HH:MM(:SS), ISO 8601,
+             HH:MM(:SS) YYYY[-/.]M[-/.]D（时分在前、日期在后，如 "15:14 2026/12/17"）
     当提供 date_str (YYYY-MM-DD) 时，还支持独立时间格式 HH:MM(:SS)（如 "8:44"）
     """
     times = []
@@ -968,6 +988,14 @@ def _extract_times_from_text(text: str, year: str = "", date_str: str = "") -> l
         p = _parse_datetime_string(match.group(1))
         if p and p[0] not in [t[0] for t in times]:
             times.append(p)
+    # 时分在前、日期在后格式 HH:MM(:SS) YYYY[-/.]M[-/.]D（如 "15:14 2026/12/17"）
+    # 记录命中区间，避免同一处时分再被“独立时间格式”用创建日期重复解析
+    time_first_spans = []
+    for match in _TIMESTAMP_TIME_FIRST_RE.finditer(text):
+        p = _parse_datetime_string(match.group(0))
+        if p and p[0] not in [t[0] for t in times]:
+            times.append(p)
+            time_first_spans.append(match.span())
     # HMI 紧凑格式 HMI:YYYYMMDD_HHMM
     for match in _TIMESTAMP_HMI_RE.finditer(text):
         y, mo, d, h, mi = int(match.group(1)), int(match.group(2)), int(match.group(3)), int(match.group(4)), int(match.group(5))
@@ -993,6 +1021,9 @@ def _extract_times_from_text(text: str, year: str = "", date_str: str = "") -> l
     # 独立时间格式 HH:MM 或 HH:MM:SS（无日期，仅当提供 date_str 时补充）
     if date_str:
         for match in _TIMESTAMP_TIME_ONLY_RE.finditer(text):
+            # 已被“时分在前、日期在后”格式完整解析的时分不再重复补全
+            if any(start <= match.start() < end for start, end in time_first_spans):
+                continue
             time_str = match.group(1)
             try:
                 if len(time_str) <= 5:  # HH:MM
@@ -1040,6 +1071,7 @@ def _extract_trigger_time_from_issue_impl(issue: dict, return_source: bool = Fal
                 # 检查标题是否只有时间无日期（创建日期可能不准）
                 has_date = bool(_TIMESTAMP_FULL_RE.search(summary) or _TIMESTAMP_ISO_RE.search(summary)
                                 or _TIMESTAMP_SLASH_RE.search(summary) or _TIMESTAMP_DOT_RE.search(summary)
+                                or _TIMESTAMP_TIME_FIRST_RE.search(summary)
                                 or _TIMESTAMP_HMI_RE.search(summary) or _TIMESTAMP_SHORT_RE.search(summary))
                 if not has_date:
                     # 标题仅有时间（如 "10:31"），日期由创建日期补全，可能不准
