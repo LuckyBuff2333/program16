@@ -52,70 +52,20 @@ flowchart LR
 | `POST /api/test/adp_lookup/stop` | 停止 |
 | `GET /api/test/adp_report` | 看完整报告 |
 
-## ADP 调用通道（MCP 新方案 / SSE 旧方案）
+## ADP 调用通道（SSE 流式）
 
-ADP 调用统一走 `_call_adp()` 分派，由配置 `adp.call_channel` 决定实际链路：
+ADP 调用统一走 SSE 流式通道：应用密钥 `AppKey`（放 body 内）+ `POST /adp/v2/chat`，支持流式增量进度（`text.delta`）、30s 心跳保活与同会话续接（复用 `ConversationId`）。
 
-| 通道 | 取值 | 鉴权 | 状态 |
-|---|---|---|---|
-| SSE 流式 | `sse`（**当前默认**） | 应用密钥 `AppKey`（放 body 内） | 生效中 |
-| MCP 网关 | `mcp` | API Key（`Authorization: Bearer`）+ `app_id` | 完整保留，切回即可用 |
+> 历史背景：曾一度切到 MCP 网关通道（`app_id` + 企业级 API Key），原因是新应用 `app_id=2132302754952427009` 的 `AppKey` 一直报 `4505004 应用密钥无效`。事后定位到真实原因是 **配置里的 AppKey 末位字符转录错了**（配置写 `…ABUrtA`，控制台实际是 `…ABUrtB`，仅差 1 个字符）。修正后 SSE 通道实测可用，MCP 通道已于 2026-12-18 移除（相关代码与配置项一并删除；MCP 专用技能 `tools/skills/log-review-pan-scan` 保留不动）。
 
-切换方式：改 `config/config.yaml` 的 `adp.call_channel`，**改完必须重启服务**（`load_config()` 有进程级缓存 `_CONFIG`）。
-
-### 两套通道的定位
-
-当前默认走 SSE 旧方案（`AppKey` + `/adp/v2/chat` 流式），MCP 网关方案作为备用保留。
-
-> 历史背景：曾一度切到 MCP 通道，原因是新应用 `app_id=2132302754952427009` 的 `AppKey` 一直报 `4505004 应用密钥无效`。事后定位到真实原因是 **配置里的 AppKey 末位字符转录错了**（配置写 `…ABUrtA`，控制台实际是 `…ABUrtB`，仅差 1 个字符）。修正后 SSE 通道实测可用，MCP 通道因此回到备用状态。
-
-> 2026-12-17 应用切换：ADP 应用已更换为 `app_id=2133391435256404929` 并重新下发 AppKey，SSE 通道实测鉴权通过且完整往返正常（`response.completed` status=success）。平台此次为「新增密钥」而非「吊销旧密钥」：旧 AppKey 与旧 `app_id` 实测均仍可用。MCP 网关的 API Key 属企业级凭据、与 `app_id` 解耦（实测旧 API Key 配新 `app_id` 握手与 `experience_chat` 均正常），因此 MCP 通道作为备用可随时切回，无需改代码。
+> 2026-12-17 应用切换：ADP 应用已更换为 `app_id=2133391435256404929` 并重新下发 AppKey，SSE 通道实测鉴权通过且完整往返正常（`response.completed` status=success）。平台此次为「新增密钥」而非「吊销旧密钥」：旧 AppKey 与旧 `app_id` 实测均仍可用。
 
 排查踩坑结论（避免重复走弯路）：
 
 - AppKey 是 **128 字符长串**，从控制台「应用调用 → 复制」取出后，人工转录极易在末位写错；平台鉴权第一步就判无效并直接终止请求，**后续 body 字段根本不会被读取**，所以加 `AppId` / `ApiKey` / `SpaceId` 等任何参数组合都无效。
 - AppKey 与 `ConversationId` **无需配套**：随机生成的会话 ID 与应用真实会话 ID 配同一把 AppKey 均能通过鉴权。
-- AppKey 与 API Key **互不通用**：AppKey 只能放 SSE 的 `body.AppKey`，API Key 只能做 MCP 的 `Authorization: Bearer`，互换分别得 `4505004` 和 HTTP 401 `invalid api-key`。
+- AppKey 与企业级 API Key **互不通用**：AppKey 只能放 SSE 的 `body.AppKey`，API Key 只能做 `Authorization: Bearer`，互换分别得 `4505004` 和 HTTP 401 `invalid api-key`。API Key 现仅供 traceid 取证技能的只读查询使用，配置项为 `adp.api_key`。
 - 官方工具 `describe_app_id_by_app_key` 可反查 AppKey 归属的 `app_id`，是判断密钥真伪的可靠手段。
-
-### MCP 通道接口
-
-| 项 | 值 |
-|---|---|
-| 端点 | `https://adp.cloud.tencent.com/plugin/mcp/921ad3a1-0def-4b8a-aaa6-4e5be898f511/mcp` |
-| 协议 | JSON-RPC 2.0 over HTTP（响应为 `application/json` 或 `text/event-stream`） |
-| 认证 | `Authorization: Bearer {adp.mcp_api_key}` |
-| 握手 | 先 `initialize` 拿 `Mcp-Session-Id` 回写请求头，再发 `notifications/initialized` |
-| 工具 | `experience_chat`（已在 `tools/skills/log-review-pan-scan/mcp.json` 的 tools 白名单登记） |
-| 单次读超时 | 1800s（`adp.mcp_read_timeout`） |
-
-调用参数：
-
-| 字段 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `app_id` | string | ✅ | `adp.app_id` |
-| `query` | string | ✅ | 拼好的分析 prompt |
-| `visitor_id` | string | ❌ | 默认 `jira_analysis_user` |
-| `incremental` | bool | ❌ | 固定 `true` |
-| `conversation_id` | string | ❌ | 续接时复用上一轮的会话 ID |
-
-返回体（`result.content[0].text`）是一段 JSON：
-
-```json
-{"request_id":"45118939-...","conversation_id":"03154f16-...","content":"智能体回复正文"}
-```
-
-### MCP 通道与 SSE 通道的行为差异
-
-| 维度 | SSE 通道 | MCP 通道 |
-|---|---|---|
-| 返回粒度 | 流式增量（`text.delta`） | 整轮跑完后一次性返回 |
-| 中途进度 | 实时推送 | 无（仅 30s 心跳保活） |
-| 续接方式 | 同 `ConversationId` | 同 `conversation_id` |
-| 报告链接 | `content.added` 事件 | 正文里的 `agent.adp-cos.com` 链接（正则提取） |
-| closeout 数据 | `text.replace` 事件 | 只能从正文正则兜底提取 |
-
-> 因返回粒度不同，MCP 通道的前端进度展示与 SSE 通道不完全一致，但下游的字段提取、报告下载、飞书写回链路完全复用。
 
 ## 迟到报告检测（首轮无报告时的补报告策略）
 
@@ -162,7 +112,7 @@ ADP 调用统一走 `_call_adp()` 分派，由配置 `adp.call_channel` 决定�
 
 调用的是腾讯混元大模型知识引擎（LKE）的 ADP 平台接口，**不是本项目封装的接口**。
 
-> 本节描述的是 `adp.call_channel=sse` 的链路，**也是当前默认链路**。
+> 本节描述的是 SSE 流式链路，即当前唯一链路。
 
 ### 协议与端点
 
@@ -502,15 +452,29 @@ reports/adp/{KEY}/*.html      HTML 原件
 
 ## 续接次数
 
-- 单条最多续接 **10 轮**（原 6 轮），可通过 `adp.max_continues` 覆盖。
+- 单条最多续接 **6 轮**，可通过 `adp.max_continues` 覆盖（口径见《ADP接口问题判别与处理策略》11.3）。
 - 单条仍有 90 分钟总超时；连续 2 轮无进展会切换为“直接输出最终结论/报告”。
-- 超过 10 轮仍无报告才判分析失败。
+- 超过 6 轮仍无报告才判分析失败。
+
+## “继续”话术的发送规则
+
+- 续接总轮数上限 **6 轮**（`adp.max_continues`），口径见《ADP接口问题判别与处理策略》11.3。
+- **句子完整性前置判断（先于所有其它续接话术）**：每轮续接先看正文结尾是不是完整句子。
+  - 没成完整句子（末行停在半句上，如“仍在下”“详见下”）→ **一律先发“继续”**，不走“只补报告”、
+    “收口追链接”“停止继续取证”等其它续接话术（没有结论可投影，智能体只会反过来确认意图）。
+  - 是完整句子 → 再按 8.1 等正常逻辑判断该发哪句话术（定向追链接、内容安全脱敏等行为不变）。
+  - 内容安全（460502）脱敏话术优先级最高，不受此前置判断影响。
+- 智能体输出含 **“收案成功/收案完成”**（报告已渲染、只差上传）时：先按 8.1 定向追链接 3 次；仍无链接则改发“继续”推进交付，不再直接判失败。
+- 本轮续接无任何新内容返回时不再发“继续”，按 8.1 切换为“停止继续取证，直接输出最终结论和 HTML 报告”；但正文仍停在半句上时不切换，持续发“继续”直到写完或用满 6 轮。
+- 正文结尾没形成完整句子（末行停在半句上，如“仍在下”）→ 判为“没写完”，直接发“继续”；此类正文**不会**触发“只补报告”话术（没有结论可投影，智能体只会反过来确认意图）。
+- 限流重发原始消息、换会话 ID 重试、内容安全脱敏续接不计入“继续”次数。
 
 ## 报告已渲染但没链接
 
 - 智能体已生成 HTML、但停在 FileToURL 之前时，不再一次补报告请求就判失败。
 - 最多连续追 3 次链接；若文本里能识别出 `report_full_*.html`，会明确要求只上传该文件并返回下载链接。
 - 连续 3 次仍无链接才判“智能体收口无报告”。
+- 若智能体已输出“收案成功”（报告已渲染、只差上传）：3 次定向追链接无果后不判失败，改发“继续”推进交付。
 
 ## 触发时间扩展字段
 

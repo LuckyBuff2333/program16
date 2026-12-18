@@ -120,13 +120,9 @@ def _get_adp_cfg() -> dict:
         "save_dir": cfg.get("save_dir", "docs/adp_results"),
         "app_id": str(cfg.get("app_id", "") or ""),
         "space_id": str(cfg.get("space_id", "") or ""),
-        "mcp_api_key": cfg.get("mcp_api_key", "") or "",
-        # 调用通道：mcp=新方案（app_id + API Key，走 MCP experience_chat）；sse=旧方案（AppKey + SSE 流式，保留备用）
-        "call_channel": str(cfg.get("call_channel", "mcp") or "mcp").lower(),
-        "mcp_url": str(cfg.get("mcp_url", "") or ""),
-        "mcp_tool": str(cfg.get("mcp_tool", "") or "experience_chat"),
-        "mcp_read_timeout": int(cfg.get("mcp_read_timeout", 1800)),
-        "visitor_id": str(cfg.get("visitor_id", "") or "jira_analysis_user"),
+        # 企业级 API Key（Authorization: Bearer）：仅供 traceid 排查技能的只读查询使用，
+        # 与应用级 AppKey 互不通用，兼容读取历史配置键 mcp_api_key
+        "api_key": cfg.get("api_key", "") or cfg.get("mcp_api_key", "") or "",
         "trace_report_base": cfg.get("trace_report_base", "http://127.0.0.1:8060"),
         "trace_report_folder": cfg.get("trace_report_folder", ""),
         "sse_read_timeout": int(cfg.get("sse_read_timeout", 180)),
@@ -189,7 +185,7 @@ def _run_trace_skill(jira_key: str, trace_id: str):
     os.makedirs(evidence_dir, exist_ok=True)
     env = dict(os.environ)
     env.update({
-        "ADP_API_KEY": str(cfg.get("mcp_api_key") or cfg.get("app_key") or ""),
+        "ADP_API_KEY": str(cfg.get("api_key") or ""),
         "ADP_APP_ID": str(cfg.get("app_id") or ""),
         "ADP_SPACE_ID": str(cfg.get("space_id") or ""),
     })
@@ -737,10 +733,17 @@ def call_adp_sse_stream(message: str, keepalive_cb=None, max_retries: int = 3, s
     # 内容安全拦截（460502）不在本层处理：交外层 run_adp_single 发脱敏续接话术。
     # 本层若全量重发，会把被拦截的原文再送一遍，大概率再次触发拦截，还白白重跑整轮推理
     _late_rounds = int(adp_cfg.get("late_report_max_rounds", 2))
+    # 正文结尾没形成完整句子 → 属于"没写完"，交外层发"继续"推进，
+    # 不能在这里发"只补报告"话术（此时无结论可投影，智能体只会反过来确认意图）
+    _tail_incomplete = _ends_with_incomplete_sentence(full_text or "")
+    if _tail_incomplete:
+        logger.info("ADP 正文结尾不完整（%s），跳过迟到报告检测，交外层发继续",
+                    (full_text or "").rstrip()[-20:])
     if (full_text and len(full_text) > 500 and not _has_downloadable_report()
             and error_code not in FATAL_ERROR_CODES
             and error_code not in CONTENT_SAFETY_CODES
-            and _is_first_call):
+            and _is_first_call
+            and not _tail_incomplete):
         if stream_sec <= 300:
             logger.info("ADP 正常收口但无报告（%.0fs < 5分钟），跳过迟到检测", stream_sec)
         else:
@@ -873,197 +876,8 @@ def call_adp_sse(message: str) -> tuple:
     return call_adp_sse_stream(message)
 
 
-# ===== ADP MCP 通道（app_id + API Key，不依赖应用密钥 AppKey）=====
-# 背景：ADP 的 /adp/v2/chat 只认 body 里的 AppKey。当前应用（app_id=2133391435256404929）
-# 已重新下发可用 AppKey，SSE 通道实测鉴权与完整往返均正常（配置 adp.call_channel=sse）；
-# MCP 网关的 experience_chat 通道作为备用保留：用 app_id + API Key 触发同一个智能体。
-# 旧方案（AppKey + SSE 流式）完整保留，通过配置 adp.call_channel 在 sse / mcp 间切换。
+# ADP 调用链路：统一使用 SSE 流式通道（AppKey + /adp/v2/chat），支持流式增量进度与同会话续接。
 
-def _mcp_parse_body(text: str) -> dict:
-    """解析 MCP 响应体：application/json 直返，或 text/event-stream 取最后一帧 data 行。"""
-    try:
-        return json.loads(text)
-    except Exception:
-        pass
-    last = []
-    for chunk in (text or "").split("\n\n"):
-        lines = [ln[5:].lstrip() for ln in chunk.splitlines() if ln.startswith("data:")]
-        if lines:
-            last = lines
-    try:
-        return json.loads("\n".join(last).strip())
-    except Exception:
-        return {"_raw": (text or "")[:400]}
-
-
-def _mcp_error_info(result: dict) -> tuple:
-    """从 MCP 返回体里提取平台错误码与错误信息，无错误时返回 ("", "")。
-
-    外层 _meta 里的 code 是包装码（如 8000999），真实业务码在 content 文本的
-    "code=4505004, msg=应用密钥无效" 中，优先取后者。
-    """
-    result = result or {}
-    meta = result.get("_meta") or {}
-    err = meta.get("com.tencent.cloud.adp/error") or {}
-    code = str(err.get("code") or "")
-    msg = ""
-    for c in (result.get("content") or []):
-        if not (isinstance(c, dict) and c.get("text")):
-            continue
-        text = c["text"]
-        m = re.search(r"code=(\d+)", text)
-        if m and m.group(1) != code:
-            code = m.group(1)
-        m2 = re.search(r"msg=(.+)$", text.strip())
-        if m2:
-            msg = m2.group(1).strip()[:300]
-        break
-    return code, msg
-
-
-def call_adp_mcp_chat(message: str, keepalive_cb=None, max_retries: int = 3,
-                      stop_event=None, conversation_id: str = None) -> tuple:
-    """通过 ADP MCP 网关调用智能体（experience_chat），返回与 SSE 通道一致的 7 元组。
-
-    鉴权用 API Key + app_id，不需要应用密钥；续接时复用 conversation_id。
-    返回: (full_text, file_urls, closeout_data, start_ts, end_ts, trace_id, signal_info)
-    """
-    import time
-    adp_cfg = _get_adp_cfg()
-    mcp_url = str(adp_cfg.get("mcp_url", "") or "")
-    api_key = str(adp_cfg.get("mcp_api_key", "") or "")
-    app_id = str(adp_cfg.get("app_id", "") or "")
-    tool_name = str(adp_cfg.get("mcp_tool", "") or "experience_chat")
-    visitor_id = str(adp_cfg.get("visitor_id", "") or "jira_analysis_user")
-    read_timeout = int(adp_cfg.get("mcp_read_timeout", 1800) or 1800)
-    if not mcp_url or not api_key or not app_id:
-        logger.error("ADP MCP 通道配置缺失: mcp_url=%s api_key=%s app_id=%s",
-                     bool(mcp_url), bool(api_key), bool(app_id))
-        return "", [], None, 0, 0, "", _build_signal(
-            "", "", "", "", False, False, "MCP 通道配置缺失（mcp_url/mcp_api_key/app_id）")
-
-    def _one_call():
-        """一次完整 MCP 会话：initialize → notifications/initialized → tools/call"""
-        with httpx.Client(verify=False, timeout=httpx.Timeout(read_timeout, connect=30)) as client:
-            headers = {"Content-Type": "application/json",
-                       "Accept": "application/json, text/event-stream",
-                       "Authorization": f"Bearer {api_key}"}
-            init = client.post(mcp_url, headers=headers, json={
-                "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                "params": {"protocolVersion": "2024-11-05", "capabilities": {},
-                           "clientInfo": {"name": "program16-adp", "version": "1.0"}}})
-            sid = init.headers.get("Mcp-Session-Id", "")
-            if sid:
-                headers["Mcp-Session-Id"] = sid
-            client.post(mcp_url, headers=headers, json={
-                "jsonrpc": "2.0", "method": "notifications/initialized"})
-            args = {"app_id": app_id, "query": message, "visitor_id": visitor_id,
-                    "incremental": True}
-            if conversation_id:
-                args["conversation_id"] = conversation_id
-            resp = client.post(mcp_url, headers=headers, json={
-                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": {"name": tool_name, "arguments": args}})
-            return _mcp_parse_body(resp.text)
-
-    t0 = time.time()
-    start_ts = int(t0 * 1000)
-    last_err = ""
-    for attempt in range(1, max_retries + 1):
-        box = {}
-
-        def _worker():
-            try:
-                box["data"] = _one_call()
-            except Exception as e:  # 网络异常/超时统一在这里捕获
-                box["exc"] = e
-
-        th = threading.Thread(target=_worker, daemon=True)
-        th.start()
-        last_keepalive = time.time()
-        # 请求是同步阻塞的：主线程负责心跳与停止信号监控
-        while th.is_alive():
-            if stop_event is not None and stop_event.is_set():
-                logger.info("ADP MCP 收到停止信号，放弃等待当前请求")
-                return "", [], None, 0, 0, "", _build_signal(
-                    "", "", "", "", False, False, "收到停止信号",
-                    conversation_id=conversation_id or "")
-            th.join(1)
-            now = time.time()
-            if keepalive_cb and now - last_keepalive >= 30:
-                keepalive_cb(round(now - t0, 1))
-                last_keepalive = now
-        if "exc" in box:
-            last_err = "%s: %s" % (type(box["exc"]).__name__, box["exc"])
-            logger.warning("ADP MCP 调用异常（第 %d/%d 次）: %s", attempt, max_retries, last_err[:200])
-            if attempt < max_retries:
-                time.sleep(min(10 * attempt, 30))
-                continue
-            return "", [], None, 0, 0, "", _build_signal(
-                "", "", "", "", False, False, last_err[:300], conversation_id=conversation_id or "")
-        data = box.get("data") or {}
-        result = data.get("result") or {}
-        err_code, err_msg = _mcp_error_info(result)
-        if err_code or result.get("isError"):
-            logger.warning("ADP MCP 平台错误: code=%s msg=%s", err_code, err_msg[:150])
-            return "", [], None, 0, 0, "", _build_signal(
-                err_code, err_msg, "", "error", False, True, "",
-                conversation_id=conversation_id or "", record_id="")
-        raw_text = ""
-        for c in (result.get("content") or []):
-            if isinstance(c, dict) and c.get("text"):
-                raw_text = c["text"]
-                break
-        end_ts = int(time.time() * 1000)
-        full_text = raw_text
-        conv_id = ""
-        trace_id = ""
-        try:
-            payload = json.loads(raw_text)
-            if isinstance(payload, dict):
-                full_text = str(payload.get("content") or raw_text)
-                conv_id = str(payload.get("conversation_id") or "")
-                trace_id = str(payload.get("request_id") or "")
-        except (json.JSONDecodeError, TypeError, ValueError):
-            pass
-        # 报告文件链接：agent.adp-cos.com 上的产物，供下游提取报告与下载
-        file_urls = []
-        for m in re.finditer(r'(https?://agent\.adp-cos\.com/[^\s)"\'<>\]]+)', full_text):
-            url = m.group(1).rstrip(".,;；。，、")
-            if any(f.get("url") == url for f in file_urls):
-                continue
-            file_urls.append({"name": unquote(url.split("/")[-1].split("?")[0]), "url": url})
-        # closeout 兜底：SSE 通道靠 text.replace 事件拿，MCP 通道只能从文本里正则提取
-        closeout_data = None
-        for pattern in [r'\{[^{}]*"ok"\s*:\s*true[^{}]*"html"[^{}]*\}', r'\{[^{}]*"case_id"[^{}]*\}']:
-            m = re.search(pattern, full_text)
-            if m:
-                try:
-                    closeout_data = json.loads(m.group())
-                    break
-                except json.JSONDecodeError:
-                    pass
-        logger.info("ADP MCP 分析完成: %d 字符, 耗时 %.0fs, conv=%s, 产物链接=%d",
-                    len(full_text), (end_ts - start_ts) / 1000, (conv_id or "")[:12], len(file_urls))
-        return full_text, file_urls, closeout_data, start_ts, end_ts, trace_id or conv_id, _build_signal(
-            "", "", "", "success", False, True, "",
-            conversation_id=conv_id or (conversation_id or ""), record_id="")
-
-
-def _call_adp(message: str, keepalive_cb=None, stop_event=None,
-              conversation_id: str = None, max_retries: int = 3) -> tuple:
-    """按配置选择 ADP 调用通道，返回统一的 7 元组结果。
-
-    adp.call_channel=mcp（默认）：MCP 网关 experience_chat（app_id + API Key，不需要 AppKey）
-    adp.call_channel=sse：旧方案，AppKey + SSE 流式（完整保留，随时可切回）
-    """
-    channel = str(_get_adp_cfg().get("call_channel", "mcp") or "mcp").lower()
-    if channel == "sse":
-        # 旧方案保留：AppKey + SSE 流式
-        return call_adp_sse_stream(message, keepalive_cb=keepalive_cb, max_retries=max_retries,
-                                   stop_event=stop_event, conversation_id=conversation_id)
-    return call_adp_mcp_chat(message, keepalive_cb=keepalive_cb, max_retries=max_retries,
-                             stop_event=stop_event, conversation_id=conversation_id)
 
 
 # ===== Step 3: 提取分析结果 =====
@@ -1386,6 +1200,52 @@ DANGLING_TAIL_PATTERN = re.compile(
 )
 
 
+# 末字属于"未完成/半途"词尾时，才认为句子是被硬切断的；
+# 末字是实词（如"证据材料""建议"）→ 是完整短语，只是没写句末标点，不按半句处理
+CUT_OFF_TAIL_CHARS = set(
+    "下中里内外前后间时仍在未待要将正把被给和与或但而并则且就都也又再更最很太"
+)
+
+
+def _ends_with_cut_off(reply: str) -> bool:
+    """末行是被硬切断的半句话 → 判为"没写完"。
+
+    典型场景：正文最后停在"仍在下""数据层准备（档 0 下"这类半句上，
+    说明流被中断而不是正常收尾。这类正文没有结论可投影，不能按"只补报告"
+    处理（智能体只会反过来确认意图），应由外层发"继续"让它接着写完。
+    """
+    import re as _re
+    text = (reply or "").rstrip()
+    if not text:
+        return False
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    raw = lines[-1]
+    last = _re.sub(r"^(?:[-*+•>#]+\s*|\d+[.、)）]\s*|\([^)]{0,8}\)\s*)+", "", raw).strip()
+    if not last or not _re.search(r"[\w一-鿿]", last):
+        return False
+    # 已有句末标点 → 是完整句子
+    if _re.search(r"[。！？!?…）)】」》\"'”’]", last):
+        return False
+    # 含其它标点（逗号/冒号/括号等）→ 是短语而不是被切断的半句
+    if _re.search(r"[，,、：:；;（）()【】\[\]「」《》…~—\-\"“”']", last):
+        return False
+    # 标题行 / 表格行 / 代码行 / 链接行 → 不是句子
+    if raw.startswith("#") or raw.startswith("```") or "|" in raw:
+        return False
+    if "http" in last or "www." in last:
+        return False
+    # 纯耗时/容量行（如"已处理 22m49s"）→ 不是句子
+    if _re.search(r"\d+(\.\d+)?\s*(ms|s|秒|分钟|分|小时|h|MB|GB|KB|%)$", last, _re.I):
+        return False
+    # 末字不是"未完成"词尾 → 是完整短语（只是没写句末标点）
+    if last[-1] not in CUT_OFF_TAIL_CHARS:
+        return False
+    # 末行过长通常是被截在中间的正常段落，不按半句处理
+    return len(last) <= 8
+
+
 def _ends_with_incomplete_sentence(reply: str) -> bool:
     """结尾没有形成完整的一句话 → 判为截断。
 
@@ -1415,6 +1275,9 @@ def _ends_with_incomplete_sentence(reply: str) -> bool:
     # 以引导词收尾 → 后面本该有内容却没有
     if DANGLING_TAIL_PATTERN.search(last):
         return True
+    # 末行是被硬切断的半句话（如"仍在下"）→ 同样是没写完
+    if _ends_with_cut_off(text):
+        return True
     return False
 
 
@@ -1436,6 +1299,9 @@ def _looks_truncated(reply: str) -> bool:
     # 短文本：只判「结尾没形成完整句子」，并排除澄清/拒答话术（它们不是截断）
     if len(text) < 10:
         return False
+    # 末行被硬切断 → 一定是没写完（不受澄清/拒答关键词排除影响）
+    if _ends_with_cut_off(text):
+        return True
     if any(k in text for k in CLARIFY_KEYWORDS) or any(k in text for k in REFUSAL_KEYWORDS):
         return False
     return _ends_with_incomplete_sentence(text)
@@ -1443,6 +1309,10 @@ def _looks_truncated(reply: str) -> bool:
 
 CONCLUDED_MARKERS = ["没有可推进", "分析完成", "无更多工作", "请给新指令",
                     "已收口", "无进一步", "没有更多", "无实质工作"]
+
+# 智能体"收案"信号：ADP 判读流程的 closeout 动作，出现即表示报告已渲染完成、
+# 只差上传，属于"报告即将产出"的强信号（此时发"继续"即可推动其完成交付）
+CASE_CLOSED_MARKERS = ["收案成功", "收案完成"]
 
 # 智能体回复"继续"后表示"已完成/要交付报告"的关键词
 DELIVERY_MARKERS = [
@@ -1456,6 +1326,12 @@ def _looks_concluded(reply: str) -> bool:
     """智能体明确表示已收口/没有可推进的工作"""
     text = reply or ""
     return any(k in text for k in CONCLUDED_MARKERS)
+
+
+def _looks_case_closed(reply: str) -> bool:
+    """智能体已完成"收案"（closeout）：报告已渲染、只差上传，报告快要出了"""
+    text = reply or ""
+    return any(k in text for k in CASE_CLOSED_MARKERS)
 
 
 def _looks_truncated_mid_tool(reply: str) -> bool:
@@ -2262,7 +2138,7 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
     # Step 2: 构建消息 + 调用 ADP
     _progress("adp_analysis", "running")
     message = build_adp_message(jira_key, description, trigger_time, attachments)
-    full_text, file_urls, closeout_data, start_ts, end_ts, trace_id, signal_info = _call_adp(
+    full_text, file_urls, closeout_data, start_ts, end_ts, trace_id, signal_info = call_adp_sse_stream(
         message, keepalive_cb=keepalive_cb, stop_event=stop_event)
     out["trace_id"] = trace_id
     _session_id = str(signal_info.get("conversation_id") or "")
@@ -2281,7 +2157,7 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                            _safe_try + 1, jira_key)
             _progress("adp_continue", "running", f"内容安全拦截，脱敏继续（第{_safe_try+1}次）")
             try:
-                _st, _su, _sc, _ss, _se, _stid, _ssig = _call_adp(
+                _st, _su, _sc, _ss, _se, _stid, _ssig = call_adp_sse_stream(
                     CONTENT_SAFETY_CONTINUE_PROMPT,
                     keepalive_cb=keepalive_cb, stop_event=stop_event,
                     conversation_id=_conv_safety)
@@ -2353,8 +2229,8 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
             logger.info("ADP 无报告链接，进入可疑未完成分支（%d 字）", len(full_text or ""))
 
         # Step 3.3: 续接机制（截断/无报告/过程叙述 → 发"继续"；限流/首轮未开工 → 重发原始消息）
-        # 续接上限：单条最多 10 轮；仍受 90 分钟单条超时保护
-        max_continues = int(_get_adp_cfg().get("max_continues", 10))
+        # 续接上限：单条最多 6 轮（见 docs/ADP接口问题判别与处理策略.md 11.3）；仍受 90 分钟单条超时保护
+        max_continues = int(_get_adp_cfg().get("max_continues", 6))
         _trunc_mid = False
         _concluded = False
         _report_requested = 0  # 已请求补报告的轮数，允许连续追链接
@@ -2377,6 +2253,13 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
             _clarify, _ = _looks_like_clarify_or_refusal(full_text, signal_info.get("reply_method", ""))
             _short_no_report = (_no_report and not _clarify and not _has_closing)
             _trunc_mid = _looks_truncated_mid_tool(full_text)
+            # 句子完整性前置判断（2026-12-18 增量）：正文结尾没形成完整一句话时，
+            # 一律先发"继续"，不走"只补报告/收口追链接/强制收尾"等其它续接话术。
+            # 完整句子则按原有正常逻辑逐项判断该发哪句话术。
+            _tail_incomplete = _ends_with_incomplete_sentence(full_text or "")
+            if _tail_incomplete:
+                logger.info("ADP 正文结尾未成完整句子（%s），优先发继续，不走其它续接话术",
+                            (full_text or "").rstrip()[-20:])
             # 交付意图检测：续接响应含“生成报告/上传文件”等关键词 → 视为收口
             if _delivery_detected:
                 _concluded = True
@@ -2386,28 +2269,35 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
             _continue_prompt = "继续"
             _has_report_path = bool(_generated_report_path(full_text or "")
                                     or re.search(r"(report_(?:full|degraded|sanitized)[^\s<>`]*\.html)", full_text or ""))
-            if _concluded or (_trunc_mid and _has_report_path):
+            # 已收案（输出含“收案成功”）：报告已渲染、只差上传，报告快要出了
+            _case_closed = _looks_case_closed(full_text)
+            if (not _tail_incomplete) and (_concluded or (_trunc_mid and _has_report_path)):
                 if _report_requested >= 3:
-                    results["完成状态"] = "分析失败"
-                    results["分析失败归因"] = "智能体收口无报告"
-                    logger.warning("ADP 已收口且连续 3 次补报告仍无链接: %s", jira_key)
-                    break
-                _report_requested += 1
-                _report_path = _generated_report_path(full_text or "")
-                _html_m = re.search(r"(report_(?:full|degraded|sanitized)[^\s<>`]*\.html)", full_text or "")
-                if _report_path:
-                    _continue_prompt = (
-                        f"报告文件 {_report_path} 已生成，请只执行 FileToURL 上传这个精确路径并返回下载链接，"
-                        "不要重新分析，不要重复生成报告"
-                    )
-                elif _html_m:
-                    _continue_prompt = (
-                        f"报告文件 {_html_m.group(1)} 已生成，请只执行 FileToURL 上传该文件并返回下载链接，"
-                        "不要重新分析，不要重复生成报告"
-                    )
+                    if not _case_closed:
+                        results["完成状态"] = "分析失败"
+                        results["分析失败归因"] = "智能体收口无报告"
+                        logger.warning("ADP 已收口且连续 3 次补报告仍无链接: %s", jira_key)
+                        break
+                    # 已收案：报告已渲染、只差上传 → 定向追链接 3 次无果后改发“继续”推进交付
+                    logger.info("ADP 已收案且定向追链接 3 次无果，转发继续: %s", jira_key)
+                    _continue_prompt = "继续"
                 else:
-                    _continue_prompt = "请把当前结论生成 HTML 分析报告，并给出下载链接"
-            if _force_final:
+                    _report_requested += 1
+                    _report_path = _generated_report_path(full_text or "")
+                    _html_m = re.search(r"(report_(?:full|degraded|sanitized)[^\s<>`]*\.html)", full_text or "")
+                    if _report_path:
+                        _continue_prompt = (
+                            f"报告文件 {_report_path} 已生成，请只执行 FileToURL 上传这个精确路径并返回下载链接，"
+                            "不要重新分析，不要重复生成报告"
+                        )
+                    elif _html_m:
+                        _continue_prompt = (
+                            f"报告文件 {_html_m.group(1)} 已生成，请只执行 FileToURL 上传该文件并返回下载链接，"
+                            "不要重新分析，不要重复生成报告"
+                        )
+                    else:
+                        _continue_prompt = "请把当前结论生成 HTML 分析报告，并给出下载链接"
+            if _force_final and not _tail_incomplete:
                 _continue_prompt = "停止继续取证，基于已收集证据直接输出最终结论和 HTML 报告"
             if err_code in CONTENT_SAFETY_CODES:
                 _continue_prompt = CONTENT_SAFETY_CONTINUE_PROMPT
@@ -2416,6 +2306,8 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                 and results.get("分析失败归因") in (
                     "分析完成但未产出HTML报告", "未完成（疑似流中断）",
                 )
+                # 结尾没写完（前置最高优先级）→ 发"继续"
+                or _tail_incomplete
                 # 结尾没写完 → 发"继续"；已拿到报告链接或智能体在追问澄清时不再续接
                 or (_looks_truncated(full_text) and not results.get("_report_url")
                     and not _clarify)
@@ -2457,7 +2349,7 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                 new_conv_id = uuid.uuid4().hex[:32]
                 _progress("adp_continue", "running", f"会话冲突({err_code})，换新ID重试")
                 logger.warning("ADP 会话冲突 %s，换新会话ID %s 重试", err_code, new_conv_id[:12])
-                cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = _call_adp(
+                cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = call_adp_sse_stream(
                     message, keepalive_cb=keepalive_cb, stop_event=stop_event, conversation_id=new_conv_id)
             elif need_continue:
                 # 续接必须复用原会话：优先用 response.created 里的 ConversationId
@@ -2465,7 +2357,7 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                 _progress("adp_continue", "running", f"第{cont_idx+1}轮续接")
                 logger.info("ADP 续接第%d次（prompt=%s, conv=%s）", cont_idx + 1,
                             _continue_prompt[:20], (_conv_use or "")[:12])
-                cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = _call_adp(
+                cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = call_adp_sse_stream(
                     _continue_prompt, keepalive_cb=keepalive_cb, stop_event=stop_event, conversation_id=_conv_use)
             else:
                 if err_code in TPM_LIMIT_CODES:
@@ -2486,7 +2378,7 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                     time.sleep(min(0.5, backoff - _waited))
                     _waited += 0.5
                 _conv_use = signal_info.get("conversation_id") or trace_id
-                cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = _call_adp(
+                cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = call_adp_sse_stream(
                     message, keepalive_cb=keepalive_cb, stop_event=stop_event, conversation_id=_conv_use)
             # 续接后保留第一次开始时间，结束时间更新为最后一次返回
             if need_new_session and cont_start:
@@ -2500,12 +2392,18 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
             full_text += ("\n" + cont_text) if cont_text else ""
             # 续接无实质进展（工具截断或结尾残缺）：连续 2 轮新增不足 200 字就切换为直接出报告
             _still_truncated = _looks_truncated(full_text) and not results.get("_report_url")
+            # 正文仍以半句结尾时不做"强制收尾"：此时发"停止继续取证"会让智能体放弃没写完的内容，
+            # 应继续发"继续"直到写完或用满续接轮数
+            _tail_now = _ends_with_cut_off(full_text or "")
             if _trunc_mid or _still_truncated:
                 if len(full_text) - _prev_len < 200:
                     _no_progress_rounds += 1
-                    if _no_progress_rounds >= 2:
+                    if _no_progress_rounds >= 2 and not _tail_now:
                         _force_final = True
                         logger.warning("ADP 续接连续无进展，切换为直接出报告: %s", jira_key)
+                    elif _tail_now:
+                        logger.info("ADP 正文仍不完整，继续发继续（无进展第%d轮）: %s",
+                                    _no_progress_rounds, jira_key)
                 else:
                     _no_progress_rounds = 0
             file_urls.extend(cont_urls)
@@ -2550,6 +2448,11 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                 break
             logger.warning("ADP 续接第%d次仍未产出报告", cont_idx + 1)
             _progress("adp_continue", "running", f"第{cont_idx+1}次续接仍无报告")
+            # 本轮无新内容返回：不再发“继续”，按 8.1 切换为直接输出结论与报告
+            if not (cont_text or "").strip() and not cont_urls:
+                _force_final = True
+                logger.warning("ADP 续接第%d次无新内容返回，切换为直接出报告: %s", cont_idx + 1, jira_key)
+                _progress("adp_continue", "running", "本轮无新内容，切换为直接出报告")
             # 检测续接响应是否含交付/收口意图（生成报告、上传文件等）
             if cont_text and any(k in cont_text for k in DELIVERY_MARKERS):
                 _delivery_detected = True

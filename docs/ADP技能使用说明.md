@@ -41,7 +41,7 @@ tools/skills/log-review-pan-scan/
 
 | 环境变量 | 配置来源 | 说明 |
 |---|---|---|
-| `ADP_API_KEY` | `adp.mcp_api_key`（回退 `adp.app_key`） | 平台 API Key |
+| `ADP_API_KEY` | `adp.api_key` | 平台 API Key |
 | `ADP_APP_ID` | `adp.app_id` | 目标应用 ID |
 | `ADP_SPACE_ID` | `adp.space_id` | 应用归属空间 ID |
 
