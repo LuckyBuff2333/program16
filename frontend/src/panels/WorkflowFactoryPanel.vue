@@ -33,6 +33,7 @@
       <el-alert v-if="!workflow.steps.length" type="info" :closable="false" show-icon
         title="还没有步骤：先从上方选择一个已有功能，点击“添加步骤”，再按顺序连接输入来源。" style="margin-top:12px"></el-alert>
 
+      <div class="wf-workspace">
       <div class="wf-canvas">
         <template v-for="(step, index) in workflow.steps" :key="step.id">
           <div class="wf-step-wrap">
@@ -49,7 +50,7 @@
                 <div class="wf-step-actions">
                   <el-checkbox v-model="step.showOutput" size="small" @change="onShowOutputChange(step)">允许展示输出</el-checkbox>
                   <el-button v-if="step.showOutput && results[step.id]" size="small" type="primary" plain @click="toggleResult(step)">
-                    {{ expandedResultId === step.id ? '收起结果' : '展示内容' }}
+                    {{ expandedResultId === step.id ? '正在展示' : '展示内容' }}
                   </el-button>
                   <el-button size="small" text :disabled="index === 0" @click="moveStep(index, -1)">上移</el-button>
                   <el-button size="small" text :disabled="index === workflow.steps.length - 1" @click="moveStep(index, 1)">下移</el-button>
@@ -94,31 +95,6 @@
                 </div>
               </div>
 
-              <transition name="wf-expand">
-              <div v-if="step.showOutput && results[step.id] && expandedResultId === step.id" class="wf-output">
-                <div class="wf-output-head">
-                  <strong>输出结果</strong>
-                  <el-tag v-if="results[step.id].ok" type="success" size="small">成功</el-tag>
-                  <el-tag v-else type="danger" size="small">失败</el-tag>
-                  <el-tag type="info" size="small">共 {{ results[step.id].rows ? results[step.id].rows.length : 0 }} 条</el-tag>
-                  <span class="wf-hint">{{ results[step.id].message }}</span>
-                </div>
-                <div class="wf-output-params">
-                  <span class="wf-hint">可复用输出：</span>
-                  <div v-for="o in actionOutputs(step.action)" :key="o.key" class="wf-output-param">
-                    <el-tag size="small" type="info">{{ o.label }}</el-tag>
-                    <span class="wf-output-preview">{{ outputPreview(step, o.key) }}</span>
-                    <el-button link type="primary" size="small" @click="copyOutput(step, o.key)">复制</el-button>
-                  </div>
-                </div>
-                <el-table v-if="results[step.id].rows && results[step.id].rows.length" :data="outputRows(step)" size="small" stripe border max-height="280">
-                  <el-table-column v-for="col in outputColumns(step)" :key="col" :prop="col" :label="col" min-width="140" show-overflow-tooltip>
-                    <template #default="{ row }">{{ formatCell(row[col]) }}</template>
-                  </el-table-column>
-                </el-table>
-                <div v-if="results[step.id].rows && results[step.id].rows.length > 30" class="wf-hint">仅展示前 30 条，完整结果用于后续步骤传递。</div>
-              </div>
-              </transition>
             </el-card>
           </div>
           <div v-if="index < workflow.steps.length - 1" class="wf-connector">
@@ -127,6 +103,43 @@
             <div class="wf-connector-line"></div>
           </div>
         </template>
+      </div>
+      <aside class="wf-result-side">
+        <el-card v-if="selectedResultStep" shadow="never" class="wf-result-card">
+          <template #header>
+            <div class="wf-result-title">
+              <span>输出结果</span>
+              <el-tag size="small" type="info">步骤 {{ selectedResultIndex + 1 }} · {{ selectedResultStep.name }}</el-tag>
+            </div>
+          </template>
+          <template v-if="results[selectedResultStep.id]">
+            <div class="wf-output-head">
+              <el-tag v-if="results[selectedResultStep.id].ok" type="success" size="small">成功</el-tag>
+              <el-tag v-else type="danger" size="small">失败</el-tag>
+              <el-tag type="info" size="small">共 {{ results[selectedResultStep.id].rows ? results[selectedResultStep.id].rows.length : 0 }} 条</el-tag>
+              <span class="wf-hint">{{ results[selectedResultStep.id].message }}</span>
+            </div>
+            <div class="wf-output-params">
+              <span class="wf-hint">可复用输出：</span>
+              <div v-for="o in actionOutputs(selectedResultStep.action)" :key="o.key" class="wf-output-param">
+                <el-tag size="small" type="info">{{ o.label }}</el-tag>
+                <span class="wf-output-preview">{{ outputPreview(selectedResultStep, o.key) }}</span>
+                <el-button link type="primary" size="small" @click="copyOutput(selectedResultStep, o.key)">复制</el-button>
+              </div>
+            </div>
+            <el-table v-if="results[selectedResultStep.id].rows && results[selectedResultStep.id].rows.length" :data="outputRows(selectedResultStep)" size="small" stripe border max-height="520">
+              <el-table-column v-for="col in outputColumns(selectedResultStep)" :key="col" :prop="col" :label="col" min-width="140" show-overflow-tooltip>
+                <template #default="{ row }">{{ formatCell(row[col]) }}</template>
+              </el-table-column>
+            </el-table>
+            <div v-if="results[selectedResultStep.id].rows && results[selectedResultStep.id].rows.length > 30" class="wf-hint">仅展示前 30 条，完整结果用于后续步骤传递。</div>
+          </template>
+          <el-empty v-else description="运行流程后在此查看该步骤结果" :image-size="70"></el-empty>
+        </el-card>
+        <el-card v-else shadow="never" class="wf-result-card wf-result-empty">
+          <el-empty description="点击左侧步骤卡片上的“展示内容”查看该步骤结果" :image-size="76"></el-empty>
+        </el-card>
+      </aside>
       </div>
 
       <div v-if="lastStep && results[lastStep.id]" class="wf-final-panel">
@@ -374,6 +387,13 @@ export default {
     lastStep() {
       const steps = this.workflow.steps || [];
       return steps.length ? steps[steps.length - 1] : null;
+    },
+    selectedResultStep() {
+      if (!this.expandedResultId) return null;
+      return (this.workflow.steps || []).find(s => s.id === this.expandedResultId) || null;
+    },
+    selectedResultIndex() {
+      return (this.workflow.steps || []).findIndex(s => s.id === this.expandedResultId);
     },
     lastStepKeys() {
       const step = this.lastStep;
@@ -837,7 +857,12 @@ export default {
 .wf-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .wf-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 16px; padding-top: 14px; border-top: 1px solid #ebeef5; }
 .wf-toolbar-right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
-.wf-canvas { margin-top: 16px; }
+.wf-workspace { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; margin-top: 16px; }
+.wf-canvas { flex: 1 1 520px; min-width: 0; }
+.wf-result-side { flex: 1 1 360px; max-width: 460px; position: sticky; top: 12px; min-width: 0; }
+.wf-result-card { border-radius: 12px; border-color: #dfe7f1; }
+.wf-result-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-weight: 700; color: #303133; }
+.wf-result-empty { min-height: 180px; }
 .wf-step-wrap { position: relative; }
 .wf-step-card { border-radius: 12px; border-color: #dfe7f1; position: relative; overflow: hidden; transition: transform .22s ease, box-shadow .22s ease, border-color .22s ease; }
 .wf-step-card::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: linear-gradient(180deg, #79a7ff, #2f6fed); opacity: .55; transition: opacity .22s ease; }
@@ -875,5 +900,8 @@ export default {
 @media (max-width: 720px) {
   .wf-toolbar-right { margin-left: 0; width: 100%; }
   .wf-fields { grid-template-columns: 1fr; }
+}
+@media (max-width: 1120px) {
+  .wf-result-side { position: static; max-width: none; }
 }
 </style>
