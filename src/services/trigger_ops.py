@@ -35,9 +35,11 @@ def _read_trigger_time(fields: dict) -> str:
     return _bitable_text(fields.get(_TT_FIELD_LEGACY, ""))
 
 # ── 云端缓存状态 ──
-_trigger_time_table_cache = {"app_token": "", "table_ids": [], "inited": False}
+_trigger_time_table_cache = {"app_token": "", "table_ids": [], "inited": False, "synced_ts": 0.0}
 _trigger_time_bugid_cache = {}  # {jira号: (table_id, record_id, trigger_time)}
 _last_cache_load_partial = False
+_invalid_trigger_tables = set()  # 已被云端删除的子表 ID，避免继续发无效请求
+_TRIGGER_TIME_TABLE_SYNC_TTL = 300  # 子表清单同步有效期（秒），到期后以云端为准重新对齐
 
 # 从共享模块导入公共工具和状态
 from src.api.routes.shared import (
@@ -195,33 +197,45 @@ def _get_trigger_time_table_cfg() -> tuple:
     :return: (app_token, table_ids_list)
     """
     from src.clients import feishu_client
+    import time as _time
     cache = _trigger_time_table_cache
-    if cache["inited"] and cache["app_token"] and cache["table_ids"]:
-        return cache["app_token"], cache["table_ids"]
+    # 清单有效期内的缓存直接复用；到期后以云端实际存在的子表为准重新对齐
+    if (cache["inited"] and cache["app_token"] and cache["table_ids"]
+            and _time.time() - cache["synced_ts"] < _TRIGGER_TIME_TABLE_SYNC_TTL):
+        return cache["app_token"], list(cache["table_ids"])
     cfg = load_config().get("feishu_bitable", {})
     app_token = cfg.get("trigger_time_app_token", "")
-    # 优先读 table_ids 列表，兼容旧版 table_id 单值
-    table_ids = cfg.get("trigger_time_table_ids", [])
+    # 优先读 table_ids 列表，兼容旧版 table_id 单值；已确认失效的子表不再使用
+    table_ids = [t for t in cfg.get("trigger_time_table_ids", []) if t not in _invalid_trigger_tables]
     if not table_ids:
         old_id = cfg.get("trigger_time_table_id", "")
-        if old_id:
+        if old_id and old_id not in _invalid_trigger_tables:
             table_ids = [old_id]
     folder = cfg.get("trigger_time_folder", "NgdFfKVhtlg3RPdPiqAcUStNnop")
     if app_token and table_ids:
-        # 自动发现云端所有触发时间表，补全 config 中缺失的
+        # 以云端为准对齐子表清单：剔除已删除的、纳入新增的
         try:
             cloud_tables = feishu_client.list_bitable_tables(app_token)
+            cloud_ids = {t.get("table_id", "") for t in cloud_tables
+                         if t.get("table_id", "") and t.get("name", "").startswith("触发时间")}
+            removed = [t for t in table_ids if t not in cloud_ids]
+            if removed:
+                logger.warning("剔除云端已删除的触发时间子表: %s",
+                               ", ".join(t[:8] for t in removed))
+                _invalid_trigger_tables.update(removed)
+            table_ids = [t for t in table_ids if t in cloud_ids]
             for t in cloud_tables:
                 tname = t.get("name", "")
                 tid = t.get("table_id", "")
                 if tid and tname.startswith("触发时间") and tid not in table_ids:
                     table_ids.append(tid)
                     logger.warning("自动发现云端触发时间表: [%s] %s", tname, tid)
-            if len(table_ids) > len(cfg.get("trigger_time_table_ids", [])):
+            if removed or len(table_ids) != len(cfg.get("trigger_time_table_ids", [])):
                 _update_config_table_ids(app_token, table_ids)
         except Exception as e:
             logger.warning("查询云端表列表失败，仅使用 config 中的 %d 张表: %s", len(table_ids), e)
         cache["app_token"], cache["table_ids"], cache["inited"] = app_token, list(table_ids), True
+        cache["synced_ts"] = _time.time()
         return app_token, list(table_ids)
     # 首次运行：自动创建多维表格
     logger.info("触发时间云端表格未配置，自动创建中...")
@@ -253,6 +267,17 @@ def _get_trigger_time_table_cfg() -> tuple:
     logger.info("触发时间云端表格已创建并回填: app_token=%s, table_ids=%s", app_token, [table_id])
     _migrate_local_trigger_times_to_cloud(app_token, table_id)
     return app_token, [table_id]
+
+
+def _drop_invalid_table(app_token: str, tid: str, reason: str = ""):
+    """剔除云端已删除的触发时间子表：同步清理本地清单、失效集合与 config"""
+    _invalid_trigger_tables.add(tid)
+    cache = _trigger_time_table_cache
+    if tid in cache["table_ids"]:
+        cache["table_ids"] = [t for t in cache["table_ids"] if t != tid]
+    if app_token and cache["table_ids"]:
+        _update_config_table_ids(app_token, cache["table_ids"])
+    logger.warning("触发时间子表已失效并剔除: %s (%s)", tid[:8], reason)
 
 
 def _migrate_local_trigger_times_to_cloud(app_token: str, table_id: str):
@@ -387,6 +412,10 @@ def _load_trigger_times_from_cloud(force_refresh: bool = False) -> dict:
             try:
                 return tid, feishu_client.list_bitable_records(app_token, tid), None
             except Exception as e:
+                _msg = str(e)
+                if 'TableIdNotFound' in _msg or 'WrongTableId' in _msg:
+                    _drop_invalid_table(app_token, tid, _msg)
+                    return tid, None, None
                 return tid, None, e
 
         from concurrent.futures import ThreadPoolExecutor
@@ -569,14 +598,22 @@ def _search_trigger_time_batch(bugids: list) -> tuple:
 
     def _query_one(tid, chunk):
         import time as _time
+        if tid in _invalid_trigger_tables:
+            return tid, [], None
         _last_err = None
         for _attempt in range(3):
             try:
                 return tid, _query_trigger_records(app_token, tid, chunk), None
             except Exception as e:
                 _last_err = e
-                # 429 限流：等待后重试
-                if 'TooManyRequest' in str(e) or '1254290' in str(e):
+                _msg = str(e)
+                # 子表已被云端删除：立即剔除，不再对该表发请求
+                if 'TableIdNotFound' in _msg or 'WrongTableId' in _msg:
+                    _drop_invalid_table(app_token, tid, _msg)
+                    return tid, [], None
+                # 429 限流（含触发频率超限）：等待后重试
+                if ('TooManyRequest' in _msg or '1254290' in _msg
+                        or 'trigger frequency limit' in _msg or '99991400' in _msg):
                     _time.sleep(1.5 * (_attempt + 1))
                     continue
                 return tid, [], e
@@ -651,8 +688,14 @@ def _refresh_table_counts():
         try:
             counts[tid] = _count_table_records(app_token, tid)
         except Exception as e:
+            _msg = str(e)
+            if 'TableIdNotFound' in _msg or 'WrongTableId' in _msg:
+                # 子表已被删除：剔除后不再参与写入表选择
+                _drop_invalid_table(app_token, tid, _msg)
+                continue
             logger.warning("统计触发时间表行数失败 %s: %s", tid, e)
-            counts[tid] = _table_counts_cache.get(tid, 0)
+            # 统计失败的表视为已满，避免被选为写入目标
+            counts[tid] = _TRIGGER_TIME_TABLE_LIMIT
     _table_counts_cache.clear()
     _table_counts_cache.update(counts)
     _table_counts_ts[0] = time.time()
@@ -868,6 +911,10 @@ def ensure_trigger_time_fields(app_token: str = "", table_ids: list = None) -> d
         try:
             existing = {f.get("field_name", "") for f in feishu_client.list_bitable_fields(app_token, tid)}
         except Exception as e:
+            _msg = str(e)
+            if 'TableIdNotFound' in _msg or 'WrongTableId' in _msg:
+                _drop_invalid_table(app_token, tid, _msg)
+                continue
             logger.warning("读取触发时间表字段失败 %s: %s", tid, e)
             continue
         for name in _TRIGGER_TIME_EXTRA_FIELDS:
@@ -999,6 +1046,11 @@ def _safe_update_records(app_token, table_id, recs, core_fields_only=lambda r: {
         feishu_client.update_bitable_records(app_token, table_id, recs)
         return True
     except Exception as e:
+        _msg = str(e)
+        if 'TableIdNotFound' in _msg or 'WrongTableId' in _msg:
+            # 子表已被删除：剔除该表并交由上层换表重试
+            _drop_invalid_table(app_token, table_id, _msg)
+            return False
         logger.warning("触发时间扩展列写入失败，检查并补列后重试: %s", e)
         try:
             ensure_trigger_time_fields(app_token, [table_id])
@@ -1022,6 +1074,11 @@ def _safe_create_records(app_token, table_id, recs):
         feishu_client.batch_create_records(app_token, table_id, recs)
         return True
     except Exception as e:
+        _msg = str(e)
+        if 'TableIdNotFound' in _msg or 'WrongTableId' in _msg:
+            # 子表已被删除：剔除该表并交由上层换表重试
+            _drop_invalid_table(app_token, table_id, _msg)
+            return False
         logger.warning("触发时间扩展列新建失败，检查并补列后重试: %s", e)
         try:
             ensure_trigger_time_fields(app_token, [table_id])
