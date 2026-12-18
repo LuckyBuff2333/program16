@@ -161,6 +161,7 @@ export default {
             { key: 'jira_lookup', label: 'Jira 查询', glyph: '查', page: 'testpage', panel: 'jira_lookup', title: 'Jira 查询', description: '通过 Jira 号或 JQL 查询 Bug 概要与根因。' },
             { key: 'app_log_download', label: 'app.log 下载', glyph: '志', page: 'testpage', panel: 'app_log_download', title: 'App.log 下载', description: '从远程服务器下载 app.log 日志文件。' },
             { key: 'time_extract', label: '时间批量提取', glyph: '时', page: 'testpage', panel: 'time_extract', title: '时间批量提取', description: '通过 JQL 或手动输入批量提取问题发生时间，并行提取并写入云端。' },
+            { key: 'workflow_factory', label: '流程工厂', glyph: '流', page: 'testpage', panel: 'workflow_factory', title: '流程工厂', description: '把已有功能串成流程，连接步骤输入来源，并控制每步是否展示输出。' },
           ],
         },
       ],

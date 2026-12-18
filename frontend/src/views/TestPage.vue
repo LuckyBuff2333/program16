@@ -24,6 +24,7 @@ import JiraLookupPanel from '../panels/JiraLookupPanel.vue';
 import AppLogDownloadPanel from '../panels/AppLogDownloadPanel.vue';
 import TimeExtractPanel from '../panels/TimeExtractPanel.vue';
 import AdpTestPanel from '../panels/AdpTestPanel.vue';
+import WorkflowFactoryPanel from '../panels/WorkflowFactoryPanel.vue';
 
 export default {
   name: 'TestPage',
@@ -34,6 +35,7 @@ export default {
     JiraLookupPanel, AppLogDownloadPanel,
     TimeExtractPanel,
     AdpTestPanel,
+    WorkflowFactoryPanel,
   },
   props: { testPanel: { type: String, default: 'batch_ai' } },
   computed: {
@@ -51,6 +53,7 @@ export default {
         app_log_download: 'AppLogDownloadPanel',
         time_extract: 'TimeExtractPanel',
         adp_test: 'AdpTestPanel',
+        workflow_factory: 'WorkflowFactoryPanel',
       };
       return map[this.testPanel] || 'BatchAiPanel';
     },
