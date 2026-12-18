@@ -194,8 +194,6 @@ _bitable_bulk_cache = {}  # key -> (timestamp, data)
 
 _BITABLE_CACHE_TTL = 300  # 5分钟
 
-_last_cache_load_partial = False
-
 _TRIGGER_TIME_TABLE_LIMIT = 500
 
 _GMLOGGER_REVIEW_KEYWORDS = {"无gmlogger", "无gmlogger文件", "无gmlogger日志文件", "无日志附件",

@@ -13,11 +13,8 @@
   "adp": {
     "app_key": "",
     "app_id": "2133391435256404929",
-    "call_channel": "sse",
-    "mcp_read_timeout": 1800,
     "space_id": "default_space",
-    "mcp_api_key": "",
-    "mcp_url": "https://adp.cloud.tencent.com/plugin/mcp/921ad3a1-0def-4b8a-aaa6-4e5be898f511/mcp",
+    "api_key": "",
     "url": "https://wss.lke.cloud.tencent.com/adp/v2/chat",
     "sandbox_base": "https://sandbox.adp.cloud.tencent.com/files?path=",
     "attach_api": "https://dpportal.apps.saic-gm.com/api/logAnalysis/attachments",
@@ -26,6 +23,7 @@
     "late_report_wait": 120,
     "late_report_wait2": 300,
     "late_report_max_rounds": 2,
+    "max_continues": 6,
     "bitable_app_token": "",
     "bitable_table_id": "tblbZDBbuidowRhX",
     "bitable_table_name": "回归测试-第一批次",
@@ -88,20 +86,7 @@
     "trigger_time_table_ids": [
       "tblhNJmpgJ2wFHsr",
       "tblpsjgFvDnWP8Af",
-      "tblf1XfWDoKUVS6a",
-      "tblMUxahB7ENNgRx",
-      "tblo1uqz6dMM18vT",
-      "tblLWh9Bqj1DOncQ",
-      "tbl0NZ7TcY7AtRAk",
-      "tbl21OuGAmlybyoc",
-      "tblDZlUcCqiWvI0Q",
-      "tblLh5uROUJAowHQ",
-      "tbls8XOf7nngf6jL",
-      "tblYPxW14DH8ZWIs",
-      "tblq5TggwlNv1s4m",
-      "tblIsoBz9hWcgtjP",
-      "tblFt4lvsLCOHSYa",
-      "tbliPlJDgTdP2GFT"
+      "tblfArFelZlhuGt5"
     ],
     "view_id": "vewxmuI3le",
     "wiki_token": ""

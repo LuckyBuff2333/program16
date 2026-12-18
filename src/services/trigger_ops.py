@@ -37,7 +37,6 @@ def _read_trigger_time(fields: dict) -> str:
 # ── 云端缓存状态 ──
 _trigger_time_table_cache = {"app_token": "", "table_ids": [], "inited": False}
 _trigger_time_bugid_cache = {}  # {jira号: (table_id, record_id, trigger_time)}
-_last_cache_load_partial = False
 
 # 从共享模块导入公共工具和状态
 from src.api.routes.shared import (
@@ -201,23 +200,31 @@ def _get_trigger_time_table_cfg() -> tuple:
     cfg = load_config().get("feishu_bitable", {})
     app_token = cfg.get("trigger_time_app_token", "")
     # 优先读 table_ids 列表，兼容旧版 table_id 单值
-    table_ids = cfg.get("trigger_time_table_ids", [])
+    # 复制一份，避免后续追加/剔除时直接改到配置对象（否则写回判断永远相等）
+    table_ids = list(cfg.get("trigger_time_table_ids", []) or [])
     if not table_ids:
         old_id = cfg.get("trigger_time_table_id", "")
         if old_id:
             table_ids = [old_id]
     folder = cfg.get("trigger_time_folder", "NgdFfKVhtlg3RPdPiqAcUStNnop")
     if app_token and table_ids:
-        # 自动发现云端所有触发时间表，补全 config 中缺失的
+        # 自动发现云端触发时间表：补全 config 中缺失的，并剔除云端已删除的表
         try:
             cloud_tables = feishu_client.list_bitable_tables(app_token)
+            live_ids = {t.get("table_id", "") for t in cloud_tables if t.get("table_id")}
+            # 云端列表为空时不做剔除，避免接口异常误删全部表
+            dead_ids = [tid for tid in table_ids if tid and live_ids and tid not in live_ids]
+            if dead_ids:
+                table_ids = [tid for tid in table_ids if tid not in dead_ids]
+                logger.warning("剔除云端已删除的触发时间表: %s", dead_ids)
             for t in cloud_tables:
                 tname = t.get("name", "")
                 tid = t.get("table_id", "")
                 if tid and tname.startswith("触发时间") and tid not in table_ids:
                     table_ids.append(tid)
                     logger.warning("自动发现云端触发时间表: [%s] %s", tname, tid)
-            if len(table_ids) > len(cfg.get("trigger_time_table_ids", [])):
+            # 表集合与 config 不一致（新增或剔除）时写回配置，保持自愈结果持久化
+            if set(table_ids) != set(cfg.get("trigger_time_table_ids", [])):
                 _update_config_table_ids(app_token, table_ids)
         except Exception as e:
             logger.warning("查询云端表列表失败，仅使用 config 中的 %d 张表: %s", len(table_ids), e)
@@ -261,9 +268,10 @@ def _migrate_local_trigger_times_to_cloud(app_token: str, table_id: str):
     local_times = _load_trigger_times_from_local()
     if not local_times:
         return
+    # 只迁移命中的时间：本地 CSV 中的空值（提取失败标记）不写入云端
     records = [{"fields": {
         "jira号": bugid, _TT_FIELD: tt
-    }} for bugid, tt in local_times.items()]
+    }} for bugid, tt in local_times.items() if tt]
     try:
         feishu_client.batch_create_records(app_token, table_id, records)
         logger.info("本地触发时间已迁移到云端: %d 条", len(records))
@@ -308,12 +316,10 @@ def _load_cloud_trigger_cache() -> tuple:
 
     不使用内存 TTL 缓存，确保每次都能拿到云端最新数据。
     云端不可用时降级读本地 CSV。
-    当任一子表加载失败时，设置 _last_cache_load_partial 标记，
-    并禁止上层写入空值。
+    任一子表加载失败时视为部分加载，本轮跳过本地-云端差值同步。
 
     :return: ({jira号: 触发时间}, {已记录的jira号})
     """
-    global _last_cache_load_partial
     from src.clients import feishu_client
     try:
         app_token, table_ids = _get_trigger_time_table_cfg()
@@ -354,18 +360,15 @@ def _load_cloud_trigger_cache() -> tuple:
                     _trigger_time_bugid_cache[jira_no] = (tid, rec.get("record_id", ""), tt)
         logger.info("云端触发时间缓存加载完成: %d 条有触发时间, %d 条已记录%s",
                     len(times), len(keys), " (部分加载)" if partial else "")
-        # 部分加载时禁止上层写入空值，避免误判“云端没有”而覆盖
+        # 部分加载时云端数据不完整，跳过差值同步，避免误判“云端没有”而重复写入
         if partial:
-            _last_cache_load_partial = True
-            logger.warning("云端触发时间为部分加载，禁止本轮空值写入")
+            logger.warning("云端触发时间为部分加载，本轮跳过本地-云端差值同步")
         else:
-            _last_cache_load_partial = False
             # 同步本地 CSV 中云端缺失的数据到云端
             _sync_local_to_cloud(times, keys)
         return times, keys
     except Exception as e:
         logger.warning("云端触发时间缓存加载失败，降级读本地 CSV: %s", e)
-        _last_cache_load_partial = True
         return _load_trigger_times_from_local(), set()
 
 
@@ -937,19 +940,11 @@ def _save_trigger_time_to_cloud(bugid: str, trigger_time: str, source: str = "",
     _wf = _build_trigger_write_fields(trigger_time, source or "未标注",
                                       _lookup_ref(bugid, {bugid: ref_time} if ref_time else None),
                                       precision=_precision)
-    # 空值保护：不覆盖已有的非空触发时间
+    # 只写入命中的时间：未命中的不写入触发时间表（不新建、不更新）
+    # VCS BUG 的清空只发生在「时间修改」功能里，提取未命中不动已有档案时间
     if not trigger_time:
-        _ensure_trigger_time_bugid_cache()
-        cached = _trigger_time_bugid_cache.get(bugid)
-        if cached and isinstance(cached, tuple) and len(cached) >= 3:
-            existing_time = cached[2]
-            if existing_time:
-                logger.warning("跳过空值写入，bugid=%s 云端已有触发时间: %s", bugid, existing_time)
-                return
-        # 缓存不完整时也禁止写入空值
-        if _last_cache_load_partial:
-            logger.warning("跳过空值写入，bugid=%s 云端缓存为部分加载，无法确认是否已有值", bugid)
-            return
+        logger.info("跳过空值写入，bugid=%s（未命中不写入触发时间表）", bugid)
+        return
     # 懒加载缓存：单条写入时优先用 filter 搜索，避免全量加载
     if not _trigger_time_bugid_cache:
         hit = _search_trigger_time_single(bugid)
@@ -1044,11 +1039,16 @@ def _write_vcs_bug_times(items: dict) -> int:
     """把问题发生时间同步写回 VCS BUG 表；失败不影响云端触发时间写入。"""
     if not items:
         return 0
+    # 只同步命中的时间：空值不清空 VCS BUG 档案中已有的有效时间
+    # （清空只允许由「时间修改」功能触发）
+    valid_items = {k: v for k, v in items.items() if v}
+    if not valid_items:
+        return 0
     try:
         from src.clients import feishu_client as _fc
         app_token = "HOARbsrB0aSViFs5AjNchSQ0nAf"
         table_id = "tblr4oboVbKsV6y1"
-        bugids = [str(k) for k in items]
+        bugids = [str(k) for k in valid_items]
         records = _fc.search_bitable_records_by_field(
             app_token, table_id, "jira号", bugids, field_names=["jira号"], timeout=30)
         update_recs = []
@@ -1059,15 +1059,15 @@ def _write_vcs_bug_times(items: dict) -> int:
             if isinstance(v, list):
                 v = "".join(str(x.get("text", "")) if isinstance(x, dict) else str(x) for x in v)
             jira = str(v or "").strip()
-            if jira in items:
+            if jira in valid_items:
                 update_recs.append({"record_id": rec["record_id"],
-                                    "fields": {"问题发生时间": items[jira]}})
+                                    "fields": {"问题发生时间": valid_items[jira]}})
         updated = 0
         for i in range(0, len(update_recs), 200):
             batch = update_recs[i:i + 200]
             _fc.update_bitable_records(app_token, table_id, batch)
             updated += len(batch)
-        logger.info("VCS BUG 问题发生时间同步完成: %d/%d", updated, len(items))
+        logger.info("VCS BUG 问题发生时间同步完成: %d/%d", updated, len(valid_items))
         return updated
     except Exception as e:
         logger.warning("VCS BUG 问题发生时间同步失败: %s", e)
@@ -1102,13 +1102,10 @@ def _batch_save_trigger_times_to_cloud(items: dict, sources: dict = None, ref_ti
         for bugid, trigger_time in items.items():
             cached = _trigger_time_bugid_cache.get(bugid)
             if cached and isinstance(cached, tuple) and len(cached) >= 3:
-                tid, rec_id, existing_tt = cached
-                # 空值保护：不覆盖已有的非空触发时间
-                if not trigger_time and existing_tt:
-                    logger.warning("跳过空值写入，bugid=%s 云端已有触发时间: %s", bugid, existing_tt)
-                    continue
-                if not trigger_time and _last_cache_load_partial:
-                    logger.warning("跳过空值写入，bugid=%s 云端缓存为部分加载", bugid)
+                tid, rec_id, _existing_tt = cached
+                # 只写入命中的时间：未命中的不落库（既不新建也不更新）
+                if not trigger_time:
+                    logger.info("跳过空值写入，bugid=%s（未命中不写入触发时间表）", bugid)
                     continue
                 # H1/M11：按精度自检；不可用时不覆盖触发时间字段，仅写自检列+备注待办标记
                 _meta = _trigger_time_meta(trigger_time, sources.get(bugid, ""),
@@ -1135,9 +1132,10 @@ def _batch_save_trigger_times_to_cloud(items: dict, sources: dict = None, ref_ti
             for bugid, trigger_time in uncached.items():
                 cached = _trigger_time_bugid_cache.get(bugid)
                 if cached and isinstance(cached, tuple) and len(cached) >= 3:
-                    tid, rec_id, existing_tt = cached
-                    if not trigger_time and existing_tt:
-                        logger.warning("跳过空值写入，bugid=%s 云端已有触发时间: %s", bugid, existing_tt)
+                    tid, rec_id, _existing_tt = cached
+                    # 只写入命中的时间：未命中的不落库
+                    if not trigger_time:
+                        logger.info("跳过空值写入，bugid=%s（未命中不写入触发时间表）", bugid)
                         continue
                     # H1/M11：同缓存命中分支，不可用时不覆盖触发时间字段
                     _meta = _trigger_time_meta(trigger_time, sources.get(bugid, ""),
@@ -1341,9 +1339,7 @@ def _save_cache_batch_progress(progress: dict):
 
 def _invalidate_bitable_cache():
     """清除批量加载缓存，在数据写入时调用"""
-    global _last_cache_load_partial
     _bitable_bulk_cache.clear()
-    _last_cache_load_partial = False
 
 
 def rebalance_trigger_time_tables() -> dict:
