@@ -10,9 +10,10 @@
           <el-input v-model="workflow.name" size="small" placeholder="流程名称" style="width:190px"></el-input>
           <el-button size="small" @click="newWorkflow">新建</el-button>
           <el-button size="small" type="primary" @click="saveWorkflow">保存</el-button>
-          <el-select v-model="savedId" size="small" placeholder="载入已保存流程" clearable style="width:180px" @change="loadSaved">
+          <el-select v-model="savedId" size="small" placeholder="载入已保存流程" style="width:180px" @change="loadSaved">
             <el-option v-for="s in savedList" :key="s.id" :label="s.name" :value="s.id"></el-option>
           </el-select>
+          <el-button size="small" type="danger" plain circle :disabled="!savedId" title="删除当前流程" @click="deleteSavedWorkflow">×</el-button>
         </div>
       </div>
 
@@ -694,6 +695,20 @@ export default {
       }
       this.results = {};
       this.expandedResultId = '';
+    },
+    async deleteSavedWorkflow() {
+      if (!this.savedId) return ElMessage.warning('请先选择要删除的流程');
+      const saved = this.savedList.find(s => s.id === this.savedId);
+      if (!saved) return;
+      try {
+        await ElMessageBox.confirm(`确定删除流程「${saved.name}」吗？删除后无法恢复。`, '删除流程', {
+          type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消', confirmButtonClass: 'el-button--danger',
+        });
+      } catch { return; }
+      this.savedList = this.savedList.filter(s => s.id !== this.savedId);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.savedList));
+      this.newWorkflow();
+      ElMessage.success('流程已删除');
     },
     async runWorkflow() {
       if (this.running || !this.workflow.steps.length) return;
