@@ -1,5 +1,7 @@
 <template>
   <div class="wf-page">
+    <el-tabs v-model="flowTab" class="wf-tabs">
+      <el-tab-pane label="流程添加" name="add">
     <el-card shadow="never" class="wf-shell">
       <div class="wf-head">
         <div>
@@ -160,6 +162,8 @@
         </template>
       </el-dialog>
     </el-card>
+      </el-tab-pane>
+    </el-tabs>
   </div>
 </template>
 
@@ -370,6 +374,7 @@ export default {
       savedId: '',
       stepSeq: 1,
       expandedResultId: '',
+      flowTab: 'add',
       editorVisible: false,
       editingStep: null,
       editorIndex: 0,
@@ -988,6 +993,8 @@ export default {
 
 <style scoped>
 .wf-page { padding: 2px 0 28px; }
+.wf-tabs :deep(.el-tabs__header) { margin-bottom: 12px; }
+.wf-tabs :deep(.el-tabs__content) { overflow: visible; }
 .wf-shell { border-radius: 10px; }
 .wf-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
 .wf-title { font-size: 18px; font-weight: 700; color: #303133; }
