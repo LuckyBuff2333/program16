@@ -36,7 +36,7 @@
       <div class="wf-canvas">
         <template v-for="(step, index) in workflow.steps" :key="step.id">
           <div class="wf-step-wrap">
-            <el-card shadow="never" class="wf-step-card" :class="{ 'is-running': step.status === 'running', 'is-error': step.status === 'error' }">
+            <el-card shadow="never" class="wf-step-card" :class="{ 'is-running': step.status === 'running', 'is-error': step.status === 'error', 'is-open': expandedResultId === step.id }">
               <div class="wf-step-head">
                 <div class="wf-step-title">
                   <el-tag type="info" effect="dark" round>步骤 {{ index + 1 }}</el-tag>
@@ -47,7 +47,10 @@
                   <el-tag v-else-if="step.status === 'skipped'" type="info" size="small">已跳过</el-tag>
                 </div>
                 <div class="wf-step-actions">
-                  <el-checkbox v-model="step.showOutput" size="small">展示输出结果</el-checkbox>
+                  <el-checkbox v-model="step.showOutput" size="small" @change="onShowOutputChange(step)">允许展示输出</el-checkbox>
+                  <el-button v-if="step.showOutput && results[step.id]" size="small" type="primary" plain @click="toggleResult(step)">
+                    {{ expandedResultId === step.id ? '收起结果' : '展示内容' }}
+                  </el-button>
                   <el-button size="small" text :disabled="index === 0" @click="moveStep(index, -1)">上移</el-button>
                   <el-button size="small" text :disabled="index === workflow.steps.length - 1" @click="moveStep(index, 1)">下移</el-button>
                   <el-button size="small" text type="danger" @click="removeStep(index)">删除</el-button>
@@ -91,7 +94,8 @@
                 </div>
               </div>
 
-              <div v-if="step.showOutput && results[step.id]" class="wf-output">
+              <transition name="wf-expand">
+              <div v-if="step.showOutput && results[step.id] && expandedResultId === step.id" class="wf-output">
                 <div class="wf-output-head">
                   <strong>输出结果</strong>
                   <el-tag v-if="results[step.id].ok" type="success" size="small">成功</el-tag>
@@ -114,6 +118,7 @@
                 </el-table>
                 <div v-if="results[step.id].rows && results[step.id].rows.length > 30" class="wf-hint">仅展示前 30 条，完整结果用于后续步骤传递。</div>
               </div>
+              </transition>
             </el-card>
           </div>
           <div v-if="index < workflow.steps.length - 1" class="wf-connector">
@@ -353,6 +358,7 @@ export default {
       savedList: [],
       savedId: '',
       stepSeq: 1,
+      expandedResultId: '',
     };
   },
   computed: {
@@ -502,12 +508,23 @@ export default {
       step.status = 'idle';
       step.config = defaultConfig(meta);
       delete this.results[step.id];
+      if (this.expandedResultId === step.id) this.expandedResultId = '';
     },
     moveStep(index, delta) {
       const to = index + delta;
       if (to < 0 || to >= this.workflow.steps.length) return;
       const arr = this.workflow.steps;
       [arr[index], arr[to]] = [arr[to], arr[index]];
+    },
+    toggleResult(step) {
+      this.expandedResultId = this.expandedResultId === step.id ? '' : step.id;
+    },
+    onShowOutputChange(step) {
+      if (!step.showOutput && this.expandedResultId === step.id) this.expandedResultId = '';
+    },
+    defaultLastResultId() {
+      const candidates = this.workflow.steps.filter(s => s.showOutput && this.results[s.id]);
+      return candidates.length ? candidates[candidates.length - 1].id : '';
     },
     async removeStep(index) {
       try {
@@ -516,6 +533,7 @@ export default {
       const id = this.workflow.steps[index].id;
       this.workflow.steps.splice(index, 1);
       delete this.results[id];
+      if (this.expandedResultId === id) this.expandedResultId = '';
     },
     onFileChange(step, key, event) {
       const file = event.target.files && event.target.files[0];
@@ -528,6 +546,7 @@ export default {
       this.workflow = { name: '未命名流程', steps: [] };
       this.results = {};
       this.savedId = '';
+      this.expandedResultId = '';
     },
     saveWorkflow() {
       if (!this.workflow.name.trim()) return ElMessage.warning('请输入流程名称');
@@ -555,12 +574,14 @@ export default {
         s.config = cfg;
       }
       this.results = {};
+      this.expandedResultId = '';
     },
     async runWorkflow() {
       if (this.running || !this.workflow.steps.length) return;
       this.running = true;
       this.stopRequested = false;
       this.results = {};
+      this.expandedResultId = '';
       WORKFLOW_ABORT = new AbortController();
       try {
         for (let i = 0; i < this.workflow.steps.length; i++) {
@@ -578,6 +599,7 @@ export default {
           step.status = result.ok ? 'done' : 'error';
           if (!result.ok && !this.continueOnError) break;
         }
+        this.expandedResultId = this.defaultLastResultId();
       } finally {
         WORKFLOW_ABORT = null;
         this.running = false;
@@ -815,8 +837,13 @@ export default {
 .wf-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .wf-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 16px; padding-top: 14px; border-top: 1px solid #ebeef5; }
 .wf-toolbar-right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
-.wf-canvas { margin-top: 14px; }
-.wf-step-card { border-radius: 10px; border-color: #dfe7f1; }
+.wf-canvas { margin-top: 16px; }
+.wf-step-wrap { position: relative; }
+.wf-step-card { border-radius: 12px; border-color: #dfe7f1; position: relative; overflow: hidden; transition: transform .22s ease, box-shadow .22s ease, border-color .22s ease; }
+.wf-step-card::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: linear-gradient(180deg, #79a7ff, #2f6fed); opacity: .55; transition: opacity .22s ease; }
+.wf-step-card:hover { transform: translateY(-2px); box-shadow: 0 10px 26px rgba(31, 67, 122, .10); border-color: #c9daf3; }
+.wf-step-card:hover::before { opacity: 1; }
+.wf-step-card.is-open { border-color: #9dbaf0; box-shadow: 0 8px 24px rgba(47, 111, 237, .10); }
 .wf-step-card.is-running { border-color: #e6a23c; box-shadow: 0 0 0 2px rgba(230,162,60,.10); }
 .wf-step-card.is-error { border-color: #f56c6c; }
 .wf-step-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
@@ -838,8 +865,13 @@ export default {
 .wf-final-panel { margin-top: 20px; padding-top: 16px; border-top: 1px solid #ebeef5; }
 .wf-final-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
 .wf-final-fallback { padding: 6px 0; }
-.wf-connector { display: flex; align-items: center; gap: 8px; justify-content: center; color: #a8abb2; font-size: 12px; padding: 8px 0 4px; }
-.wf-connector-line { height: 1px; width: 64px; background: #dcdfe6; }
+.wf-connector { display: flex; align-items: center; gap: 8px; justify-content: center; color: #a8abb2; font-size: 12px; padding: 8px 0 6px; }
+.wf-connector span { animation: wf-arrow 1.8s ease-in-out infinite; }
+.wf-connector-line { height: 1px; width: 72px; background: linear-gradient(90deg, transparent, #c9daf3); }
+.wf-connector-line:last-child { transform: scaleX(-1); }
+.wf-expand-enter-active, .wf-expand-leave-active { transition: opacity .2s ease, transform .2s ease; }
+.wf-expand-enter-from, .wf-expand-leave-to { opacity: 0; transform: translateY(-6px); }
+@keyframes wf-arrow { 0%, 100% { transform: translateY(0); opacity: .55; } 50% { transform: translateY(3px); opacity: 1; } }
 @media (max-width: 720px) {
   .wf-toolbar-right { margin-left: 0; width: 100%; }
   .wf-fields { grid-template-columns: 1fr; }
