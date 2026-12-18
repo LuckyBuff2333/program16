@@ -26,7 +26,7 @@
         <div class="wf-toolbar-right">
           <el-checkbox v-model="continueOnError" size="small">失败后继续</el-checkbox>
           <el-button type="success" :loading="running" :disabled="!workflow.steps.length" @click="runWorkflow">▶ 运行流程</el-button>
-          <el-button v-if="running" type="danger" @click="stopRequested = true">停止</el-button>
+          <el-button v-if="running" type="danger" @click="stopWorkflow">停止</el-button>
         </div>
       </div>
 
@@ -205,6 +205,7 @@ const ACTIONS = [
 ];
 
 const ACTION_MAP = Object.fromEntries(ACTIONS.map(a => [a.value, a]));
+let WORKFLOW_ABORT = null;
 
 function defaultConfig(meta) {
   const cfg = {};
@@ -250,6 +251,7 @@ function rowTime(row) {
 
 async function requestJson(url, payload = {}, isForm = false) {
   const opts = { method: 'POST' };
+  if (WORKFLOW_ABORT) opts.signal = WORKFLOW_ABORT.signal;
   if (isForm) {
     opts.body = payload;
   } else {
@@ -266,6 +268,7 @@ async function requestJson(url, payload = {}, isForm = false) {
 
 async function streamSSE(url, payload, isForm = false, onEvent = null) {
   const opts = { method: 'POST' };
+  if (WORKFLOW_ABORT) opts.signal = WORKFLOW_ABORT.signal;
   if (isForm) {
     opts.body = payload;
   } else {
@@ -415,6 +418,7 @@ export default {
       this.running = true;
       this.stopRequested = false;
       this.results = {};
+      WORKFLOW_ABORT = new AbortController();
       try {
         for (let i = 0; i < this.workflow.steps.length; i++) {
           const step = this.workflow.steps[i];
@@ -431,8 +435,13 @@ export default {
           if (!result.ok && !this.continueOnError) break;
         }
       } finally {
+        WORKFLOW_ABORT = null;
         this.running = false;
       }
+    },
+    stopWorkflow() {
+      this.stopRequested = true;
+      if (WORKFLOW_ABORT) WORKFLOW_ABORT.abort();
     },
     sourceResult(step, index) {
       if (step.source === 'prev' && index > 0) return this.results[this.workflow.steps[index - 1].id] || null;
