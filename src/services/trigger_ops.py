@@ -519,6 +519,7 @@ _trigger_cloud_cache = None
 _trigger_cloud_cache_ts = 0.0
 _table_counts_cache = {}  # {tid: count} 表记录数缓存
 _table_counts_ts = [0.0]  # 缓存时间戳
+_table_write_lock = threading.RLock()  # 触发时间表新增写入临界区锁（计数→分配→建表→写入→回写计数）
 
 
 def _invalidate_trigger_cloud_cache():
@@ -698,6 +699,25 @@ def _refresh_table_counts():
     _table_counts_cache.update(counts)
     _table_counts_ts[0] = time.time()
     logger.info("表记录数缓存已刷新(实际行数): %s", {k[:8]: v for k, v in counts.items()})
+    return _table_counts_cache
+
+
+def _count_tables_realtime(app_token: str, table_ids: list) -> dict:
+    """写入前实时统计各子表真实行数（不走 5 分钟缓存；统计失败的表视为已满）"""
+    counts = {}
+    for tid in table_ids:
+        try:
+            counts[tid] = _count_table_records(app_token, tid)
+        except Exception as e:
+            _msg = str(e)
+            if 'TableIdNotFound' in _msg or 'WrongTableId' in _msg:
+                _drop_invalid_table(app_token, tid, _msg)
+                continue
+            logger.warning("实时统计触发时间表行数失败 %s: %s", tid, e)
+            counts[tid] = _TRIGGER_TIME_TABLE_LIMIT
+    _table_counts_cache.clear()
+    _table_counts_cache.update(counts)
+    _table_counts_ts[0] = time.time()
     return counts
 
 
@@ -1057,11 +1077,20 @@ def _safe_update_records(app_token, table_id, recs, core_fields_only=lambda r: {
             return False
 
 
-def _safe_create_records(app_token, table_id, recs):
-    """带扩展列的批量新建：缺列时先补列再重试，最后才退回核心字段"""
+def _safe_create_records(app_token, table_id, recs, result_out=None):
+    """带扩展列的批量新建：缺列时先补列再重试，最后才退回核心字段
+
+    :param result_out: 可选列表；成功时把云端返回的 records 追加进去（用于回填缓存）
+    """
     from src.clients import feishu_client
+
+    def _collect(resp):
+        if result_out is not None:
+            result_out.extend((resp or {}).get("records") or [])
+
     try:
-        feishu_client.batch_create_records(app_token, table_id, recs)
+        _res = feishu_client.batch_create_records(app_token, table_id, recs)
+        _collect(_res)
         return True
     except Exception as e:
         _msg = str(e)
@@ -1072,7 +1101,8 @@ def _safe_create_records(app_token, table_id, recs):
         logger.warning("触发时间扩展列新建失败，检查并补列后重试: %s", e)
         try:
             ensure_trigger_time_fields(app_token, [table_id])
-            feishu_client.batch_create_records(app_token, table_id, recs)
+            _res = feishu_client.batch_create_records(app_token, table_id, recs)
+            _collect(_res)
             logger.info("触发时间补列后新建成功: %s", table_id)
             return True
         except Exception as e_retry:
@@ -1080,11 +1110,80 @@ def _safe_create_records(app_token, table_id, recs):
         core = [{"fields": {k: v for k, v in r.get("fields", {}).items()
                             if k in ("jira号", _TT_FIELD, "提取时间", "备注")}} for r in recs]
         try:
-            feishu_client.batch_create_records(app_token, table_id, core)
+            _res = feishu_client.batch_create_records(app_token, table_id, core)
+            _collect(_res)
             return True
         except Exception as e2:
             logger.warning("触发时间新建仍然失败: %s", e2)
             return False
+
+
+def _create_records_with_limit(app_token: str, table_ids: list, keyed_records: list) -> tuple:
+    """触发时间新增记录统一入口：严格按每表 12000 行上限分配并写入。
+
+    keyed_records: [(key, {"fields": {...}}), ...]
+    - 写前实时统计每张表真实行数（不信任 5 分钟缓存），进程内加锁串行化；
+    - 按剩余容量从大到小依次填满各表，每表不超过 12000 行；
+    - 全部表满时循环创建新子表（新表按真实 total 计算余量，兼容默认空行）；
+    - 写入失败不推进计数、不丢弃剩余记录，返回 (False, 已成功记录)。
+    返回 (ok: bool, created: [{key, table_id, record_id, fields}])
+    """
+    created = []
+    if not keyed_records:
+        return True, created
+    with _table_write_lock:
+        tids = list(table_ids)
+        counts = _count_tables_realtime(app_token, tids)
+        pending = list(keyed_records)
+        while pending:
+            available = sorted(
+                [(tid, _TRIGGER_TIME_TABLE_LIMIT - int(counts.get(tid, _TRIGGER_TIME_TABLE_LIMIT)))
+                 for tid in tids if int(counts.get(tid, _TRIGGER_TIME_TABLE_LIMIT)) < _TRIGGER_TIME_TABLE_LIMIT],
+                key=lambda x: x[1], reverse=True)
+            if available:
+                target_tid, space = available[0]
+            else:
+                from src.clients import feishu_client as _fc
+                cloud_tables = _fc.list_bitable_tables(app_token)
+                cloud_tids = {t["table_id"] for t in cloud_tables if t.get("table_id")}
+                cloud_tids.update(tids)
+                target_tid = _create_trigger_time_subtable(app_token, len(tids) + 1, cloud_tids)
+                tids.append(target_tid)
+                _trigger_time_table_cache["table_ids"] = list(tids)
+                _update_config_table_ids(app_token, tids)
+                try:
+                    counts[target_tid] = _count_table_records(app_token, target_tid)
+                except Exception as e:
+                    logger.warning("新建触发时间子表行数统计失败 %s: %s", target_tid, e)
+                    counts[target_tid] = _TRIGGER_TIME_TABLE_LIMIT
+                _table_counts_cache[target_tid] = counts[target_tid]
+                space = _TRIGGER_TIME_TABLE_LIMIT - int(counts[target_tid])
+                if space <= 0:
+                    continue
+            batch = pending[:space]
+            recs = [r for _, r in batch]
+            results = []
+            ok = _safe_create_records(app_token, target_tid, recs, result_out=results)
+            if not ok:
+                if target_tid in _invalid_trigger_tables:
+                    # 子表已被云端删除：剔除后换表继续写
+                    tids = [t for t in tids if t != target_tid]
+                    counts.pop(target_tid, None)
+                    continue
+                logger.warning("触发时间新增写入失败(表 %s)，未写入 %d 条", target_tid, len(pending))
+                return False, created
+            counts[target_tid] = int(counts.get(target_tid, 0)) + len(batch)
+            _table_counts_cache[target_tid] = counts[target_tid]
+            _table_counts_ts[0] = time.time()
+            for i, (key, rec) in enumerate(batch):
+                cr = results[i] if i < len(results) else {}
+                created.append({"key": key, "table_id": target_tid,
+                                "record_id": (cr or {}).get("record_id", ""),
+                                "fields": rec.get("fields", {})})
+            logger.info("云端触发时间批量新建: %d 条 (表 %s, 当前 %d/%d)",
+                        len(batch), target_tid, counts[target_tid], _TRIGGER_TIME_TABLE_LIMIT)
+            pending = pending[space:]
+        return True, created
 
 
 def _write_vcs_bug_times(items: dict) -> int:
@@ -1180,7 +1279,7 @@ def _batch_save_trigger_times_to_cloud(items: dict, sources: dict = None, ref_ti
             except Exception as e:
                 logger.warning("增量搜索触发时间失败，仅处理可确认记录: %s", e)
             # 写入前刷新各表真实行数：缓存为空时也要统计，否则会误选已满的表
-            table_counts = _refresh_table_counts()
+            # （新增记录由 _create_records_with_limit 内部实时统计真实行数）
             for bugid, trigger_time in uncached.items():
                 cached = _trigger_time_bugid_cache.get(bugid)
                 if cached and isinstance(cached, tuple) and len(cached) >= 3:
@@ -1202,10 +1301,6 @@ def _batch_save_trigger_times_to_cloud(items: dict, sources: dict = None, ref_ti
                     })
                 elif trigger_time:
                     new_items.append((bugid, trigger_time))
-        else:
-            table_counts = {}
-            for tid in table_ids:
-                table_counts[tid] = 0  # 不需要精确计数，仅需键存在
         # 批量更新
         for tid, recs in updates_by_table.items():
             _safe_update_records(app_token, tid, recs)
@@ -1219,45 +1314,23 @@ def _batch_save_trigger_times_to_cloud(items: dict, sources: dict = None, ref_ti
                             tt = item["fields"].get(_TT_FIELD, "")
                             _trigger_time_bugid_cache[b] = (t, rid, tt)
                             break
-        # 批量新建：按 500 条上限分批写入，优先填充空位最多的表
+        # 批量新建：统一入口按每表 12000 上限分配（实时计数 + 加锁 + 全满循环建新表）
         if new_items:
-            remaining = list(new_items)
-            while remaining:
-                # 按剩余空间从大到小排序，优先填空位最多的表
-                available = [(tid, _TRIGGER_TIME_TABLE_LIMIT - table_counts.get(tid, 0))
-                             for tid in table_ids if table_counts.get(tid, 0) < _TRIGGER_TIME_TABLE_LIMIT]
-                available.sort(key=lambda x: x[1], reverse=True)
-                if not available:
-                    # 所有表已满，创建新表
-                    from src.clients import feishu_client as _fc
-                    cloud_tables = _fc.list_bitable_tables(app_token)
-                    cloud_tids = {t["table_id"] for t in cloud_tables if t.get("table_id")}
-                    cloud_tids.update(table_ids)
-                    target_tid = _create_trigger_time_subtable(app_token, len(table_ids) + 1, cloud_tids)
-                    table_ids.append(target_tid)
-                    table_counts[target_tid] = 0
-                    _trigger_time_table_cache["table_ids"] = list(table_ids)
-                    _update_config_table_ids(app_token, table_ids)
-                    space = _TRIGGER_TIME_TABLE_LIMIT
-                else:
-                    target_tid, space = available[0]
-                batch = remaining[:space]
-                remaining = remaining[space:]
-                create_records = []
-                for bid, tt in batch:
-                    # M11：新建记录同样走自检反馈，不可用时触发时间置空并打待办标记
-                    fields = {"jira号": bid, "提取时间": now_str,
-                              **_build_trigger_write_fields(
-                                  tt, sources.get(bid, ""), _lookup_ref(bid, ref_times),
-                                  precision=precisions.get(bid) or _resolve_time_precision(bid, tt))}
-                    create_records.append({"fields": fields})
-                _safe_create_records(app_token, target_tid, create_records)
-                table_counts[target_tid] = table_counts.get(target_tid, 0) + len(batch)
-                logger.info("云端触发时间批量新建: %d 条 (表 %s, 当前 %d/%d)",
-                            len(create_records), target_tid, table_counts[target_tid], _TRIGGER_TIME_TABLE_LIMIT)
+            keyed = []
+            for bid, tt in new_items:
+                # M11：新建记录同样走自检反馈，不可用时触发时间置空并打待办标记
+                fields = {"jira号": bid, "提取时间": now_str,
+                          **_build_trigger_write_fields(
+                              tt, sources.get(bid, ""), _lookup_ref(bid, ref_times),
+                              precision=precisions.get(bid) or _resolve_time_precision(bid, tt))}
+                keyed.append((bid, {"fields": fields}))
+            ok_create, created = _create_records_with_limit(app_token, table_ids, keyed)
             # 更新本地缓存
             for bid, tt in new_items:
                 _trigger_time_bugid_cache.pop(bid, None)
+            if not ok_create:
+                logger.warning("云端触发时间批量新建未全部成功（成功 %d/%d）", len(created), len(new_items))
+                return False
     except Exception as e:
         logger.warning("云端触发时间批量写入失败: %s", e)
         # 云端写入失败时保留本地缓存，避免下次重复提取（本地与云端短暂不一致可接受）

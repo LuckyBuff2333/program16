@@ -24,7 +24,7 @@ def _run_batch_update(items):
                   lambda *a, **k: {"code": 0}), \
             patch("src.services.trigger_ops._get_trigger_time_table_cfg",
                   return_value=("app_tok", ["tbl_first", "tbl_second"])), \
-            patch("src.services.trigger_ops._refresh_table_counts",
+            patch("src.services.trigger_ops._count_tables_realtime",
                   return_value={"tbl_first": 0, "tbl_second": 0}), \
             patch("src.clients.feishu_client.list_bitable_tables", return_value=[]), \
             patch("src.services.trigger_ops._search_trigger_time_batch",

@@ -690,44 +690,27 @@ def batch_update_trigger_time(req: BatchUpdateRequest):
             logger.info("批量更新问题发生时间: 表 %s，共 %d 条", tid[:8], len(recs))
         except Exception as e:
             logger.warning("批量更新问题发生时间失败(表 %s): %s", tid[:8], e)
-    # 批量新建记录：按各表剩余容量选表（单表上限 12000 行，不能写进已满的表）
+    # 批量新建记录：统一入口按每表 12000 上限分配（实时计数 + 加锁 + 全满循环建新表）
     if _create_recs:
-        from src.services.trigger_ops import (
-            _refresh_table_counts, _TRIGGER_TIME_TABLE_LIMIT,
-            _create_trigger_time_subtable, _update_config_table_ids)
-        counts = _refresh_table_counts()
+        from src.services.trigger_ops import _create_records_with_limit
         tids = _get_trigger_time_table_cfg()[1]
-        # 剩余容量从大到小分配，先填空位最多的表
-        avail = sorted([(tid, _TRIGGER_TIME_TABLE_LIMIT - counts.get(tid, 0))
-                        for tid in tids if counts.get(tid, 0) < _TRIGGER_TIME_TABLE_LIMIT],
-                       key=lambda x: x[1], reverse=True)
-        groups = []
-        pending = list(_create_recs)
-        for tid, space in avail:
-            if not pending:
-                break
-            take = pending[:space]
-            pending = pending[space:]
-            groups.append((tid, take))
-        if pending:
-            # 所有表均已满：新建子表承接剩余记录，保证不突破单表行数上限
-            cloud_tids = {t["table_id"] for t in feishu_client.list_bitable_tables(app_token)}
-            new_tid = _create_trigger_time_subtable(app_token, len(tids) + 1, cloud_tids)
-            tids.append(new_tid)
-            _update_config_table_ids(app_token, tids)
-            groups.append((new_tid, pending))
-        for tid, recs in groups:
-            try:
-                created = feishu_client.batch_create_records(app_token, tid, recs)
-                # 回填缓存：新建记录的 record_id 可直接复用，避免后续再次全表搜索
-                for rec, item in zip(created.get("records", []), recs):
-                    rec_id = rec.get("record_id", "")
-                    if rec_id:
-                        _trigger_time_bugid_cache[item["bugid"]] = (
-                            tid, rec_id, item["fields"].get(_TT_FIELD, ""))
-                logger.info("批量新建问题发生时间: 表 %s，共 %d 条", tid[:8], len(recs))
-            except Exception as e:
-                logger.warning("批量新建问题发生时间失败(表 %s): %s", tid, e)
+        keyed = [(it["bugid"], {"fields": it["fields"]}) for it in _create_recs]
+        ok_create, created = False, []
+        try:
+            ok_create, created = _create_records_with_limit(app_token, tids, keyed)
+        except Exception as e:
+            logger.warning("批量新建问题发生时间失败: %s", e)
+        # 回填缓存：新建记录的 record_id 可直接复用，避免后续再次全表搜索
+        by_key = {c["key"]: c for c in created}
+        for item in _create_recs:
+            cr = by_key.get(item["bugid"])
+            if cr and cr.get("record_id"):
+                _trigger_time_bugid_cache[item["bugid"]] = (
+                    cr["table_id"], cr["record_id"], item["fields"].get(_TT_FIELD, ""))
+        if created:
+            logger.info("批量新建问题发生时间: %d 条", len(created))
+        if not ok_create:
+            logger.warning("批量新建问题发生时间未全部成功（成功 %d/%d）", len(created), len(_create_recs))
     # 批量删除云端记录（按表聚合）
     for tid, rec_ids in _delete_by_table.items():
         try:

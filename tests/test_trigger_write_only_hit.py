@@ -32,6 +32,7 @@ def _setup(monkeypatch, rec=None):
     monkeypatch.setattr(trigger_ops, "_invalidate_trigger_cloud_cache", lambda *a, **k: None)
     monkeypatch.setattr(trigger_ops, "_get_trigger_time_table_cfg", lambda *a, **k: (APP, [TBL]))
     monkeypatch.setattr(trigger_ops, "_refresh_table_counts", lambda *a, **k: {TBL: 0})
+    monkeypatch.setattr(trigger_ops, "_count_tables_realtime", lambda app, tids: {tid: 0 for tid in tids})
     monkeypatch.setattr(trigger_ops, "_search_trigger_time_batch", lambda *a, **k: ({}, set()))
     monkeypatch.setattr(trigger_ops, "_create_trigger_time_subtable", lambda *a, **k: "tbl_new")
     # 扩展列计算不参与本用例断言，直接打桩避免依赖配置/缓存
