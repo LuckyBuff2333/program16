@@ -19,6 +19,11 @@
         <el-button size="small" @click="setJql('week')">本周新增 Bug</el-button>
         <el-button size="small" @click="setJql('lastWeek')">上周新增 Bug</el-button>
         <el-button size="small" @click="setJql('no_label')">无问题发生时间标签</el-button>
+        <el-divider direction="vertical" style="margin:0 4px"></el-divider>
+        <el-date-picker v-model="customDateRange" type="daterange" value-format="YYYY-MM-DD"
+          range-separator="至" start-placeholder="开始日期" end-placeholder="结束日期"
+          size="small" style="width:260px" />
+        <el-button size="small" type="success" :loading="running" @click="extractCustomDate">时间段提取</el-button>
       </div>
     </el-card>
 
@@ -410,6 +415,7 @@ export default {
     return {
       activeTab: 'jql',
       jql: '',
+      customDateRange: [] as string[],
       manualBugids: '',
       skipCached: true,
       filterAiPreliminary: true,
@@ -583,6 +589,22 @@ export default {
       return map[judge] || 'info';
     },
     setJql(key: string) { this.jql = JQL_PRESETS[key] || ''; },
+    extractCustomDate() {
+      if (!this.customDateRange || this.customDateRange.length !== 2) {
+        return ElMessage.warning('请先选择开始和结束日期');
+      }
+      // 与「Jira 查询」页时间段查询一致的 JQL 构造：结束日期取次日 00:00 作为开区间，保证结束当天全天包含
+      const [start, end] = this.customDateRange;
+      const toSlash = (s: string) => s.replace(/-/g, '/');
+      const dt = new Date(end);
+      dt.setDate(dt.getDate() + 1);
+      const p2 = (n: number) => String(n).padStart(2, '0');
+      const endExclusive = `${dt.getFullYear()}/${p2(dt.getMonth() + 1)}/${p2(dt.getDate())}`;
+      const jql = `created >= "${toSlash(start)}" AND created < "${endExclusive}" AND issuetype = "bug" AND project = VCS_Info4.0_High_Platform_PATAC_Jira`;
+      this.jql = jql;
+      // 查询到之后直接进入时间批量提取
+      this.startExtract();
+    },
     async startExtract() {
       if (this.running) return ElMessage.warning('已有提取任务在运行，请等待完成或先停止');
       const _now = Date.now();
