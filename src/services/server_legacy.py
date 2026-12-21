@@ -272,6 +272,10 @@ _OCR_BARE_TIME_RE = re.compile(r'(?<![a-zA-Z0-9\-/.])(\d{2})(\d{2})(?![a-zA-Z0-9
 # 仅严格孤立的4位数字才补冒号：前后不能紧挨数字/字母/中文/单位
 _OCR_ISOLATED_BARE_TIME_RE = re.compile(
     r'(?<![\w\u4e00-\u9fff])(\d{2})(\d{2})(?![\w\u4e00-\u9fff])')
+# 缺冒号修复专用：排除 ASCII/文件路径边界，允许中文时间标签前缀（如“时间1435”），
+# 右侧同时排除中文单位（如“1435公里”）与文件扩展名（如“1435.mp4”）
+_OCR_FIX_BARE_TIME_RE = re.compile(
+    r'(?<![A-Za-z0-9_./\-])(\d{2})(\d{2})(?![A-Za-z0-9_./\-\u4e00-\u9fff])')
 
 # 视频播放器进度条：HH:MM:SS / HH:MM:SS 或 HH:MM / HH:MM（不是真实录制时间）
 _OCR_PROGRESS_BAR_RE = re.compile(r'\d{1,2}[.:,;]\d{2}(?:[.:,;]\d{2})?\s*/\s*\d{1,2}[.:,;]\d{2}(?:[.:,;]\d{2})?')
@@ -4545,11 +4549,10 @@ def _parse_any_log_filename_time(fname: str):
 
 
 def _diag_gmlogger_times(attachments: list) -> list:
-    """识别日志附件并解析文件名时间，返回 [(时间字符串, datetime)]
+    """识别 gmlogger 日志附件并解析文件名时间，返回 [(时间字符串, datetime)]
 
-    之前只认文件名含 "gmlogger" 或 .log/.txt 的附件，导致
-    GMLog_20261027_152355.7z / pataclogger_2026_10_27_17_15_0.part01.rar /
-    784da062_20261027_173855.7z 这类明明带时间的日志包被判成“无参考”。
+    仅 gmlogger/gmlog 外层文件名可作为参考时间；pataclogger、哈希前缀 .7z 等
+    普通压缩包外层文件名不参与（其包内 main 时间由 _diag_gmlogger_main_times 提取）。
     """
     times = []
     for att in attachments:
@@ -6367,7 +6370,7 @@ def _fix_ocr_missing_colon(text: str) -> str:
         if 0 <= hh <= 23 and 0 <= mm <= 59:
             return f"{m.group(1)}:{m.group(2)}"
         return m.group(0)
-    return _OCR_ISOLATED_BARE_TIME_RE.sub(_try_insert_colon, text)
+    return _OCR_FIX_BARE_TIME_RE.sub(_try_insert_colon, text)
 
 
 def _current_year_for_ocr() -> int:
