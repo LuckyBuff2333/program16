@@ -1750,7 +1750,7 @@ def _bot_jql_search_only(chat_id: str, jql_key: str):
             feishu_client.send_bot_message(chat_id, f"未找到 JQL 编号 {jql_key}")
             return
         label, jql = preset
-        issues = _jc.search_issues(jql, max_results=2000)
+        issues = _jc.search_issues(jql, max_results=3500)
         if _is_cancelled(chat_id):
             feishu_client.send_bot_message(chat_id, "任务已被用户取消")
             return
@@ -3200,7 +3200,7 @@ def _bot_run_batch_ai(chat_id: str, jql_key: str, count: int, exec_mode: str = "
         # 步骤1：JQL搜索
         feishu_client.send_bot_message(chat_id, f"步骤1/5：JQL搜索 [{jql_key}({label})]...")
         try:
-            issues = _jc.search_issues(jql, max_results=2000)
+            issues = _jc.search_issues(jql, max_results=3500)
             candidates = [(i.get("key") or "").strip() for i in issues if "VCU" in (i.get("key") or "").upper()]
         except Exception as e:
             logger.warning("机器人 JQL 搜索失败: %s", e)
@@ -3400,7 +3400,7 @@ def _bot_run_batch_ai_single_round(chat_id: str, jql_key: str, count: int, exec_
         # 步骤1：JQL搜索
         feishu_client.send_bot_message(chat_id, f"[{round_num}/{total_rounds}] 步骤1/5：JQL搜索 [{jql_key}({label})]...")
         try:
-            issues = _jc.search_issues(jql, max_results=2000)
+            issues = _jc.search_issues(jql, max_results=3500)
             candidates = [(i.get("key") or "").strip() for i in issues if "VCU" in (i.get("key") or "").upper()]
         except Exception as e:
             logger.warning("机器人 JQL 搜索失败: %s", e)
