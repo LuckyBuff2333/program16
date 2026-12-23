@@ -5,6 +5,7 @@
 import os
 import re
 import json
+import time
 import uuid
 import subprocess
 import sys
@@ -42,11 +43,38 @@ CONTENT_SAFETY_CONTINUE_PROMPT = (
     "请输出：结论、根因、影响模块、触发条件、修复建议，并生成 HTML 报告。"
 )
 
-# 迟到报告续接话术：同一会话内已有分析结论，只补报告文件
+# 迟到报告续接话术：仅在已有结论时要求补报告，避免断言“已完成”导致反弹
 # 关键点：不重发原始消息（避免平台重新拉附件、重复整轮推理，339 万 input token 再跑一遍）
 LATE_REPORT_CONTINUE_PROMPT = (
-    "请基于当前会话已完成的分析结论，直接产出 HTML 分析报告并上传，返回可下载链接。"
-    "不要重新下载附件、不要重复已输出的分析过程，只补齐报告文件。"
+    "如果当前会话已经形成明确结论，请只做报告交付：基于当前结论生成 HTML 分析报告并上传，"
+    "返回可下载链接，不要重新分析、不要重复已输出内容。"
+    "如果尚未形成结论，请不要生成空报告，直接说明当前进度、缺失项和下一步。"
+)
+
+# 正文被截断/半句时的续写话术
+CONTINUE_TAIL_PROMPT = (
+    "请从上一轮中断的位置继续输出，接着补完最后一句和当前未完成的章节。"
+    "不要重复已输出内容，不要重新分析；完成后再根据是否已有明确结论决定是否生成 HTML 报告。"
+)
+
+# 过程叙述/步骤未完成时的续接话术
+CONTINUE_STEP_PROMPT = (
+    "请继续执行当前会话尚未完成的步骤，只推进未完成部分。"
+    "不要重复“继续等待”、不要重新规划、不要重复已完成的步骤；"
+    "如果无法推进，请直接说明具体阻塞点和缺失项。"
+)
+
+# 已有结论、只补报告时使用的条件式话术
+REPORT_READY_PROMPT = (
+    "如果当前已经形成明确结论，请立即把当前结论生成 HTML 分析报告并给出下载链接。"
+    "如果尚未形成结论，请不要生成空报告；先完成当前未完成的判定步骤，并在完成后返回当前进度。"
+)
+
+# 停止取证、强制收尾时的条件式话术
+FORCE_FINAL_PROMPT = (
+    "停止继续取证。仅基于当前会话已经收集到的证据输出最终结论和 HTML 报告。"
+    "如果当前尚未形成结论，或存在日志/附件阻塞，请直接说明阻塞原因、已收集内容和缺失项，"
+    "不要编造结论，也不要生成空报告。"
 )
 
 # 并发限流码：原样重发原始请求（会话是空的）
@@ -264,8 +292,24 @@ def _run_trace_skill(jira_key: str, trace_id: str):
 
 _ATTACH_CACHE = {}
 _ATTACH_ROOT_CACHE = {}
+_ATTACH_FALLBACK_ERROR = {}
 _ATTACH_CACHE_LOCK = __import__("threading").Lock()
 _ATTACH_CACHE_MAX_SIZE = 5000  # 缓存容量上限，超出时清理过期条目
+
+
+def _set_attach_fallback_error(jira_key: str, reason: str) -> None:
+    """记录当前 Jira 的 REST 兜底失败原因，供 run_adp_single 写回明确归因。"""
+    with _ATTACH_CACHE_LOCK:
+        if reason:
+            _ATTACH_FALLBACK_ERROR[jira_key] = reason
+        else:
+            _ATTACH_FALLBACK_ERROR.pop(jira_key, None)
+
+
+def get_attach_fallback_error(jira_key: str) -> str:
+    """读取当前 Jira 的 REST 兜底失败原因。"""
+    with _ATTACH_CACHE_LOCK:
+        return str(_ATTACH_FALLBACK_ERROR.get(jira_key) or "")
 
 
 def _prune_attach_cache():
@@ -370,13 +414,111 @@ def _query_attachments_dpportal(jira_key: str):
     return None
 
 
-def query_attachments(jira_key: str):
-    """查询 JIRA 附件列表（带本地短期缓存）。
+def _normalize_rest_attachments(raw_attachments: list) -> list:
+    """把 Jira REST 附件元数据转换成现有附件过滤逻辑可识别的结构。"""
+    normalized = []
+    for att in raw_attachments or []:
+        content = str(att.get("content") or att.get("url") or "").strip()
+        if not content:
+            continue
+        item = dict(att)
+        item["downloadUrl"] = content  # 仅用于本地过滤，下载后会替换为签名 URL
+        if _is_valid_attachment(item):
+            normalized.append(item)
+    return normalized
 
-    仅使用 dpportal 接口：其返回的签名 URL 可被 ADP 沙箱匿名下载。
-    Jira REST 附件 URL 需要登录，ADP 只会拿到登录页，因此不再回退。
+
+def _download_rest_attachment(jira_key: str, att: dict, cfg: dict, deadline: float, stop_event=None) -> str:
+    """下载单个 Jira 附件到本地缓存并校验大小，返回本地路径。"""
+    from src.core import attachment_guard
+    from src.services.adp_attachment_fallback import cache_path, jira_auth_headers
+
+    path = cache_path(jira_key, att)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    remaining = max(1, int(deadline - time.time()))
+    max_bytes = int(cfg.get("max_file_bytes") or attachment_guard.MAX_ATTACHMENT_BYTES)
+    attachment_guard.stream_download(
+        str(att.get("content") or att.get("url") or ""),
+        jira_auth_headers(), path,
+        timeout=int(cfg.get("download_timeout_seconds") or 1800),
+        bugid=jira_key, max_bytes=max_bytes, filename=att.get("filename", ""),
+        use_cache=True, stop_event=stop_event, deadline_seconds=remaining)
+    expected = int(att.get("size") or 0)
+    actual = os.path.getsize(path)
+    if expected and actual != expected:
+        raise RuntimeError(f"附件大小不一致: 期望 {expected}，实际 {actual}")
+    return path
+
+
+def _query_attachments_jira_rest(jira_key: str, progress_cb=None, stop_event=None) -> list:
+    """dpportal 连续异常后的单 Jira 兜底：Jira REST 下载 → 本地签名 URL。"""
+    from src.clients import jira_client
+    from src.services.adp_attachment_fallback import (cleanup_expired, get_config,
+                                                      is_ready, register_file,
+                                                      remove_jira_files)
+
+    cfg = get_config()
+    if not is_ready(cfg):
+        _set_attach_fallback_error(jira_key, "Jira REST 兜底未配置公网地址或签名密钥")
+        logger.warning("Jira REST 附件兜底未启用: %s", jira_key)
+        return None
+    try:
+        cleanup_expired(cfg=cfg)
+        if progress_cb:
+            progress_cb("attachments", "running", "dpportal 连续异常，切换 Jira REST 获取附件")
+        issue = jira_client.fetch_issue(jira_key)
+        raw = (issue.get("fields") or {}).get("attachment") or []
+        attachments = _normalize_rest_attachments(raw)
+        if not attachments:
+            _set_attach_fallback_error(jira_key, "")
+            logger.info("Jira REST 兜底: %s 无有效日志附件", jira_key)
+            return []
+        total_size = sum(int(a.get("size") or 0) for a in attachments)
+        if cfg.get("max_total_bytes") and total_size > int(cfg["max_total_bytes"]):
+            raise RuntimeError(f"Jira 附件总量超过限制: {total_size} bytes")
+        started = time.time()
+        deadline = started + int(cfg.get("download_timeout_seconds") or 1800)
+        result = []
+        for idx, att in enumerate(attachments, 1):
+            if stop_event is not None and stop_event.is_set():
+                raise TimeoutError("用户停止")
+            if progress_cb:
+                progress_cb("attachments", "running",
+                            f"Jira REST 下载附件 {idx}/{len(attachments)}: {att.get('filename', '')}")
+            path = _download_rest_attachment(jira_key, att, cfg, deadline, stop_event)
+            registered = register_file(path, att.get("filename", ""), jira_key,
+                                       att.get("mimeType", ""), cfg=cfg)
+            item = {k: v for k, v in att.items() if k not in ("content", "url", "downloadUrl")}
+            item.update({"filename": att.get("filename", ""), "size": att.get("size", 0),
+                         "downloadUrl": registered["url"], "source": "jira_rest_fallback",
+                         "attachment_id": att.get("id", "")})
+            result.append(item)
+        _set_attach_fallback_error(jira_key, "")
+        logger.info("Jira REST 兜底完成: %s，%d 个附件", jira_key, len(result))
+        return result
+    except Exception as e:
+        remove_jira_files(jira_key, cfg=cfg)
+        reason = f"Jira REST 附件兜底失败: {str(e)[:160]}"
+        _set_attach_fallback_error(jira_key, reason)
+        logger.warning("%s (%s)", reason, jira_key, exc_info=True)
+        return None
+
+
+def query_attachments(jira_key: str, progress_cb=None, stop_event=None):
+    """查询 JIRA 附件列表：默认走 dpportal，连续异常时单 Jira 走 REST 兜底。
+
+    dpportal 返回签名 URL，可被 ADP 沙箱匿名下载；REST 兜底会先下载到本地，
+    再生成 1 小时有效的公网签名 URL，绝不把 Jira 登录 URL 直接传给 ADP。
     """
-    return _query_attachments_dpportal(jira_key)
+    adp_cfg = _get_adp_cfg()
+    if not (adp_cfg.get("attach_api_key") or os.environ.get("ADP_ATTACH_API_KEY", "")):
+        logger.warning("dpportal 附件查询未配置 attach_api_key，不启用 REST 兜底: %s", jira_key)
+        return None
+    attachments = _query_attachments_dpportal(jira_key)
+    if attachments is not None:
+        _set_attach_fallback_error(jira_key, "")
+        return attachments
+    return _query_attachments_jira_rest(jira_key, progress_cb=progress_cb, stop_event=stop_event)
 
 
 # ===== Step 2: 构建消息 + 调用 ADP SSE =====
@@ -480,6 +622,10 @@ def call_adp_sse_stream(message: str, keepalive_cb=None, max_retries: int = 3, s
     _is_first_call = conversation_id is None
     # 支持续接场景：复用传入的 conversation_id，否则生成新的
     conv_id = conversation_id or uuid.uuid4().hex[:32]
+    if _should_stop():
+        logger.info("ADP 调用前收到停止信号，直接中止: conv=%s", conv_id[:12])
+        return "", [], None, 0, 0, "", _build_signal(
+            "", "", "", "", False, False, "已停止", conversation_id=conv_id)
     payload = {
         "RequestId": uuid.uuid4().hex[:32],
         "ConversationId": conv_id,
@@ -765,6 +911,9 @@ def call_adp_sse_stream(message: str, keepalive_cb=None, max_retries: int = 3, s
                             "续接话术" if _use_prompt else "全量重发兜底")
                 prev_text_len = len(full_text)
                 prev_file_count = len(file_urls)
+                if _should_stop():
+                    logger.info("ADP 内层续接前收到停止信号，取消第 %d 轮: conv=%s", round_idx + 1, conv_id[:12])
+                    break
                 try:
                     payload2 = dict(payload)
                     payload2["RequestId"] = uuid.uuid4().hex[:32]
@@ -1394,33 +1543,158 @@ def _looks_like_process_narration(reply: str) -> bool:
     return len(hits) >= 2
 
 
+# 续接终止信号：输入/证据硬阻塞与智能体明确拒答/无结论
+_EVIDENCE_BLOCKER_MARKERS = (
+    "下载链接过期", "链接已过期", "签名URL已过期", "expires 时间戳已过",
+    "分卷缺失", "缺少分卷", "无法正常解包", "无法关联分卷", "无法解包", "分卷缺",
+    "链接过期", "签名无效", "证据不可达", "没有任何日志", "没有日志证据",
+    "连一条日志都读不到", "日志包缺失", "从未下载成功", "无法下载成功",
+    "没有 main.log", "无法补全", "分析因日志包缺失而无法启动",
+)
+_REFUSAL_BLOCKER_MARKERS = (
+    "我不能执行这个请求", "没有可以继续", "没有可以“继续”的东西",
+    "没有可以'继续'的东西", "本会话没有产生任何", "当前会话并没有",
+    "我不会假装", "不会编造", "不会伪造",
+)
+_NO_CONCLUSION_BLOCKER_MARKERS = (
+    "没有任何结论", "没有结论可产出", "无法完成定位归因",
+    "尚未完成判读三件套", "没有完成任何实质性",
+)
+_REPORT_JIRA_RE = re.compile(r"[A-Z][A-Z0-9]+-\d+")
+
+
+def _detect_response_blocker(reply: str) -> tuple:
+    """识别明确的证据阻塞/拒答/无结论返回，返回 (简明分类, 命中证据)。"""
+    text = str(reply or "")
+    for marker in _EVIDENCE_BLOCKER_MARKERS:
+        if marker in text:
+            return "证据不可达", marker
+    if "不存在任何" in text and "分析结论" in text:
+        return "报告未产出", "不存在任何分析结论"
+    for marker in _REFUSAL_BLOCKER_MARKERS:
+        if marker in text:
+            return "智能体拒答", marker
+    for marker in _NO_CONCLUSION_BLOCKER_MARKERS:
+        if marker in text:
+            return "报告未产出", marker
+    return "", ""
+
+
+def _report_identity_matches(jira_key: str, html_file: str = "", report_url: str = "") -> bool:
+    """报告文件名/URL 中出现 Jira 号时，必须与当前 Jira 一致。"""
+    keys = set(_REPORT_JIRA_RE.findall(f"{html_file or ''} {report_url or ''}"))
+    return not keys or jira_key in keys
+
+
+def _apply_report_identity_guard(jira_key: str, results: dict) -> bool:
+    """拦截串案报告；不匹配时清空报告链接，避免挂载到错误 Jira。"""
+    if not isinstance(results, dict):
+        return True
+    html_file = str(results.get("_html_file") or "")
+    report_url = str(results.get("_report_url") or "")
+    if not html_file and not report_url:
+        return True
+    if _report_identity_matches(jira_key, html_file, report_url):
+        return True
+    logger.warning("ADP 报告归属不匹配，忽略: jira=%s html=%s url=%s",
+                   jira_key, html_file, report_url[:160])
+    results["_report_url"] = ""
+    results["_html_file"] = ""
+    results.pop("报告链接（分析报告、可观测报告）", None)
+    results["_report_identity_rejected"] = True
+    return False
+
+
+def _round_has_structured_progress(cont_text: str, cont_urls, cont_close, before_results: dict,
+                                   after_results: dict) -> bool:
+    """判断续接轮是否有结构化进展，避免用几百字过程文本充当进展。"""
+    if cont_close or cont_urls:
+        return True
+    if after_results.get("_report_url") and not before_results.get("_report_url"):
+        return True
+    if after_results.get("_report_file_token") and not before_results.get("_report_file_token"):
+        return True
+    text = str(cont_text or "").strip()
+    if not text:
+        return False
+    if _detect_response_blocker(text)[0]:
+        return False
+    if _looks_like_process_narration(text):
+        return False
+    if _looks_concluded(text) and not after_results.get("_report_url"):
+        return False
+    if any(k in text for k in ("收案成功", "收案完成", "findings", "report_meta", "source_ref", "证据行")):
+        return True
+    return len(text) >= 800
+
+
+def _stop_requested(stop_event) -> bool:
+    return bool(stop_event is not None and stop_event.is_set())
+
+
+def _record_continuation_round(rounds: list, jira_key: str, round_no: int, prompt: str,
+                               conv: str, trace_id: str, response_text: str,
+                               urls, closeout, signal_info: dict, stopped: bool = False):
+    """保存每轮续接的话术、返回摘要和产物证据，供复盘与失败归因使用。"""
+    if rounds is None:
+        return
+    sig = signal_info or {}
+    excerpt = " ".join(str(response_text or "").split())[:500]
+    entry = {
+        "jira_key": jira_key,
+        "round": round_no,
+        "prompt": prompt,
+        "conversation_id": conv,
+        "trace_id": trace_id,
+        "response_excerpt": excerpt,
+        "new_chars": len(response_text or ""),
+        "file_urls": len(urls or []),
+        "closeout": bool(closeout),
+        "error_code": sig.get("error_code", ""),
+        "error_msg": str(sig.get("error_msg", ""))[:200],
+        "stopped": bool(stopped),
+    }
+    rounds.append(entry)
+    logger.info("ADP 续接轮次证据: jira=%s round=%d prompt=%s conv=%s trace=%s chars=%d files=%d closeout=%s error=%s stopped=%s excerpt=%s",
+                jira_key, round_no, (prompt or "")[:40], (conv or "")[:12], (trace_id or "")[:12],
+                entry["new_chars"], entry["file_urls"], entry["closeout"], entry["error_code"],
+                entry["stopped"], excerpt[:200])
+
+
 # 错误分类（对外统一写入的短分类，避免长句影响筛选/统计）
-FAILURE_CATEGORIES = ["澄清", "拒答", "模型超时", "输出截断", "流式中断",
-                      "无日志附件", "附件接口异常", "报告未产出", "报告下载失败",
-                      "输入内容安全", "输出内容安全", "平台限流", "平台配置错误",
-                      "会话冲突", "网络异常", "待人工排查"]
+FAILURE_CATEGORIES = [
+    "证据不可达", "附件接口异常", "无日志附件", "平台限流", "平台配置错误",
+    "内容安全", "模型超时", "流式中断", "报告未产出", "报告下载失败",
+    "报告归属异常", "无有效进展", "智能体拒答", "智能体追问", "会话冲突",
+    "网络异常", "待人工排查",
+]
 
 _CATEGORY_RULES = [
-    (("追问", "澄清"), "澄清"),
-    (("拒答",), "拒答"),
-    (("输入内容安全",), "输入内容安全"),
-    (("输出内容安全",), "输出内容安全"),
-    (("模型超时", "分析超时", "超时自动取消"), "模型超时"),
-    (("截断", "工具调用", "MaxTokens", "max_tokens", "分析输出被截断"), "输出截断"),
-    (("流异常", "流式中断", "SSE", "未完成", "疑似流中断"), "流式中断"),
+    (("报告归属异常",), "报告归属异常"),
+    (("证据不可达", "链接过期", "链接已失效", "分卷缺", "缺少分卷", "分卷缺失",
+      "无法解包", "签名无效", "证据缺失", "日志包缺失", "无法补全"), "证据不可达"),
     (("无日志附件",), "无日志附件"),
     (("附件接口异常", "dpportal"), "附件接口异常"),
-    (("报告下载失败", "下载失败", "404", "链接已失效", "沙箱"), "报告下载失败"),
-    (("报告渲染", "未产出HTML", "报告链接", "收口无报告", "未拿到 HTML"), "报告未产出"),
-    (("限流", "并发超限", "容量"), "平台限流"),
-    (("配置错误", "余额"), "平台配置错误"),
+    (("报告下载失败", "报告下载被拒绝", "报告下载服务端错误"), "报告下载失败"),
+    (("不能执行这个请求", "没有可以继续", "拒答"), "智能体拒答"),
+    (("追问", "澄清", "问卷"), "智能体追问"),
+    (("输入内容安全", "输出内容安全", "内容安全"), "内容安全"),
+    (("模型超时", "分析超时", "超时自动取消", "单条任务超时"), "模型超时"),
+    (("截断", "工具调用", "MaxTokens", "max_tokens", "流中断", "流式中断",
+      "SSE", "未完成", "疑似流中断", "无返回"), "流式中断"),
+    (("报告渲染", "未产出HTML", "报告链接", "收口无报告", "未拿到 HTML",
+      "分析完成但未产出", "分析过程未完成", "不存在任何分析结论", "报告未产出"), "报告未产出"),
+    (("无有效进展", "连续无进展", "无结构化进展"), "无有效进展"),
+    (("限流", "并发超限", "容量", "TPM"), "平台限流"),
+    (("配置错误", "余额", "AppKey 无效", "Token 校验失败", "应用不存在",
+      "应用停用", "应用未发布"), "平台配置错误"),
     (("会话冲突",), "会话冲突"),
     (("连接超时", "网络异常"), "网络异常"),
 ]
 
 
 def short_failure_category(detail: str) -> str:
-    """把详细归因映射成统一短分类（澄清/拒答/分析超时/...）"""
+    """把详细归因映射成统一的简明失败分类。"""
     text = str(detail or "")
     for keywords, category in _CATEGORY_RULES:
         if any(k in text for k in keywords):
@@ -1596,7 +1870,7 @@ def extract_adp_results(full_text: str, closeout_data: dict, start_ts: int, end_
 def save_adp_local(jira_key: str, full_text: str, closeout_data: dict,
                    file_urls: list = None, description: str = "", trigger_time: str = "",
                    attachment_count: int = 0, results: dict = None, elapsed_sec: float = 0,
-                   trace_id: str = "") -> str:
+                   trace_id: str = "", continuation_rounds: list = None) -> str:
     """保存完整分析报告到本地 docs/adp_results/{jira_key}/"""
     adp_cfg = _get_adp_cfg()
     save_dir = get_path("doc_dir") if adp_cfg["save_dir"] == "docs/adp_results" else adp_cfg["save_dir"]
@@ -1657,6 +1931,7 @@ def save_adp_local(jira_key: str, full_text: str, closeout_data: dict,
         "file_urls": file_urls or [],
         "results": {k: v for k, v in (results or {}).items() if not k.startswith("_")},
         "_report_url": (results or {}).get("_report_url", ""),
+        "continuation_rounds": continuation_rounds or [],
         "full_text_length": len(full_text),
         "saved_at": ts,
     }
@@ -1775,15 +2050,95 @@ def batch_wall_minutes(results: list) -> float:
     return round(max(0.0, minutes), 1)
 
 
+_BATCH_DURATION_EXCLUDED_STATUSES = {"", "分析失败", "无法分析"}
+_TABLE_BATCH_NO_RE = re.compile(r"^(\d{4})-(\d{2,})$")
+_TABLE_BATCH_NO_LOCK = threading.RLock()
+
+
+def _field_text(value) -> str:
+    """兼容飞书文本/链接/富文本字段取值。"""
+    if isinstance(value, list):
+        return " ".join(str((x.get("text") or x.get("link") or "") if isinstance(x, dict) else x)
+                        for x in value if x)
+    if isinstance(value, dict):
+        return str(value.get("text") or value.get("link") or "")
+    return "" if value is None else str(value)
+
+
+def next_adp_table_batch_no(app_token: str, table_id: str, now=None) -> str:
+    """按表内日期+序号生成批次号，例如 1223-01、1223-02。"""
+    from src.clients import feishu_client
+    with _TABLE_BATCH_NO_LOCK:
+        records = feishu_client.list_bitable_records(app_token, table_id)
+        prefix = (now or datetime.now()).strftime("%m%d")
+        max_seq = 0
+        for rec in records:
+            value = _field_text((rec.get("fields") or {}).get("批次号", "")).strip()
+            m = _TABLE_BATCH_NO_RE.match(value)
+            if m and m.group(1) == prefix:
+                max_seq = max(max_seq, int(m.group(2)))
+        return f"{prefix}-{max_seq + 1:02d}"
+
+
+def _parse_record_datetime(value):
+    try:
+        return datetime.strptime(_field_text(value).strip(), "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+
+
+def _table_batch_minutes(records: list) -> tuple:
+    """按批次号计算墙钟耗时，返回 ({批次号: 分钟}, 总分钟)。"""
+    groups = {}
+    for rec in records or []:
+        fields = rec.get("fields") or {}
+        batch_no = _field_text(fields.get("批次号", "")).strip()
+        if not batch_no:
+            continue
+        if _field_text(fields.get("完成状态", "")).strip() in _BATCH_DURATION_EXCLUDED_STATUSES:
+            continue
+        start = _parse_record_datetime(fields.get("start_time", ""))
+        end = _parse_record_datetime(fields.get("end_time", ""))
+        if not start or not end or end < start:
+            continue
+        groups.setdefault(batch_no, []).append((start, end))
+    minutes = {}
+    for batch_no, pairs in groups.items():
+        start = min(s for s, _ in pairs)
+        end = max(e for _, e in pairs)
+        minutes[batch_no] = round((end - start).total_seconds() / 60.0, 1)
+    return minutes, round(sum(minutes.values()), 1)
+
+
+def recompute_adp_table_total(app_token: str, table_id: str, records: list = None) -> float:
+    """按表内批次号重算总耗时，并写回同一子表全部记录。"""
+    from src.clients import feishu_client
+    records = records if records is not None else feishu_client.list_bitable_records(app_token, table_id)
+    if not any(_field_text((r.get("fields") or {}).get("批次号", "")).strip() for r in records):
+        logger.warning("ADP 表总耗时重算跳过：表 %s 没有批次号", table_id[:8])
+        return 0.0
+    batch_minutes, total = _table_batch_minutes(records)
+    field_names = {str(f.get("field_name") or "")
+                   for f in feishu_client.list_bitable_fields(app_token, table_id)}
+    updates = []
+    for r in records:
+        if not r.get("record_id"):
+            continue
+        fields = {"总耗时(分)": f"{total:.1f}"}
+        batch_no = _field_text((r.get("fields") or {}).get("批次号", "")).strip()
+        if "批次总耗时" in field_names and batch_no:
+            fields["批次总耗时"] = f"{batch_minutes.get(batch_no, 0.0):.1f}"
+        updates.append({"record_id": r.get("record_id"), "fields": fields})
+    for i in range(0, len(updates), 100):
+        feishu_client.update_bitable_records(app_token, table_id, updates[i:i + 100])
+    logger.info("ADP 表总耗时重算: 表 %s 批次 %s，合计 %.1f 分",
+                table_id[:8], batch_minutes, total)
+    return total
+
+
 def apply_adp_batch_total(app_token: str, selected_table_id: str,
                           batch_minutes: float, batch_has_success: bool):
-    """累加本次执行所选表的「总耗时(分)」。
-
-    口径：总耗时 = 表内当前总耗时 + 本批次实际耗时
-    - 本批次实际耗时 = 批次内最早 start_time ~ 最晚 end_time 的差值（batch_wall_minutes）
-    - 表内当前总耗时取现有「总耗时(分)」最大值（整表同一值），在其上累加
-    - 全失败批次不记录；只处理本次选中的表，不读取、不修改其它子表或主表
-    """
+    """累加本次执行所选表的「总耗时(分)」（历史表兼容口径）。"""
     if not batch_has_success or not selected_table_id:
         return
     from src.clients import feishu_client
@@ -1981,7 +2336,7 @@ def write_adp_to_feishu(jira_key: str, fields_dict: dict) -> dict:
                     isinstance(x, dict) and x.get("file_token") for x in _report_val)
             if not _has_report:
                 write_fields["完成状态"] = "分析失败"
-                write_fields.setdefault("分析失败归因", "未拿到 HTML 报告")
+                write_fields.setdefault("分析失败归因", "报告未产出")
             elif not _has_module_and_confidence(_module, _confidence):
                 write_fields["完成状态"] = "降级完成-但没模块信息"
                 write_fields.pop("agent分析的问题模块", None)
@@ -2019,9 +2374,7 @@ def write_adp_to_feishu(jira_key: str, fields_dict: dict) -> dict:
         else:
             write_fields.pop("报告链接（分析报告、可观测报告）", None)
             if report_url and not is_sandbox:
-                existing = write_fields.get("分析失败归因", "") or ""
-                suffix = f"\n报告链接（下载受限）: {report_url}"
-                write_fields["分析失败归因"] = (existing + suffix).strip()
+                logger.info("ADP 报告链接不可下载，未写入表: %s", report_url[:160])
         feishu_client.update_bitable_records(app_token, table_id,
                                               [{"record_id": record_id, "fields": write_fields}])
         # 单条流程：单条即一批，按该条实际耗时（start_time ~ end_time）累加总耗时
@@ -2102,16 +2455,19 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
 
     # Step 1: 查附件
     _progress("attachments", "running")
-    attachments = query_attachments(jira_key)
+    attachments = query_attachments(jira_key, progress_cb=_progress, stop_event=stop_event)
     _attach_root_cause = get_attach_root_cause(jira_key)
     if _attach_root_cause:
         out["attach_root_cause"] = _attach_root_cause
     # 接口异常（非 JSON/网关错误）：不是“无附件”，标分析失败，交由人工/下次重跑
     if attachments is None:
-        out["error"] = "ADP附件接口异常"
-        out["results"] = {"完成状态": "分析失败", "分析失败归因": "附件接口异常"}
-        out["fail_type"] = "ADP附件接口异常"
-        _progress("attachments", "fail", "附件接口异常")
+        _fallback_reason = get_attach_fallback_error(jira_key)
+        out["error"] = _fallback_reason or "ADP附件接口异常"
+        out["failure_detail"] = out["error"]
+        out["results"] = {"完成状态": "分析失败",
+                          "分析失败归因": "附件接口异常"}
+        out["fail_type"] = "附件接口异常"
+        _progress("attachments", "fail", out["error"])
         _stamp_elapsed()
         return out
     out["attachment_count"] = len(attachments)
@@ -2136,6 +2492,13 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
     _progress("attachments", "done", f"{len(valid_atts)} 个有效附件（共 {len(attachments)} 个）")
 
     # Step 2: 构建消息 + 调用 ADP
+    if _stop_requested(stop_event):
+        out["stopped"] = True
+        out["error"] = "收到停止信号，未调用 ADP"
+        out["results"] = {"完成状态": "分析失败", "分析失败归因": "流式中断"}
+        out["fail_type"] = "流式中断"
+        _stamp_elapsed()
+        return out
     _progress("adp_analysis", "running")
     message = build_adp_message(jira_key, description, trigger_time, attachments)
     full_text, file_urls, closeout_data, start_ts, end_ts, trace_id, signal_info = call_adp_sse_stream(
@@ -2180,16 +2543,19 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
         if err_code in CONTENT_SAFETY_CODES and not full_text:
             fail_reason = "输出内容安全拦截(460502，已尝试脱敏续接)"
             out["error"] = fail_reason
-            out["results"] = {"完成状态": "分析失败", "分析失败归因": fail_reason}
-            out["fail_type"] = fail_reason
+            out["failure_detail"] = fail_reason
+            out["results"] = {"完成状态": "分析失败", "分析失败归因": "内容安全"}
+            out["fail_type"] = "内容安全"
             _progress("adp_analysis", "fail", fail_reason)
             _stamp_elapsed()
             return out
     if err_code in FATAL_ERROR_CODES:
         fail_reason = classify_adp_failure(error="", full_text="", signal_info=signal_info)
         out["error"] = fail_reason
-        out["results"] = {"完成状态": "分析失败", "分析失败归因": fail_reason}
-        out["fail_type"] = fail_reason
+        out["failure_detail"] = fail_reason
+        out["results"] = {"完成状态": "分析失败",
+                          "分析失败归因": short_failure_category(fail_reason)}
+        out["fail_type"] = out["results"]["分析失败归因"]
         _progress("adp_analysis", "fail", fail_reason)
         _stamp_elapsed()
         return out
@@ -2197,7 +2563,7 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
         out["error"] = "ADP 无返回（待重试）"
         out["retry_empty"] = True
         out["results"] = {"完成状态": "分析失败", "分析失败归因": "流式中断"}
-        out["fail_type"] = "ADP 无返回"
+        out["fail_type"] = "流式中断"
         _progress("adp_analysis", "fail", "无返回，已记录待重试")
         _stamp_elapsed()
         return out
@@ -2212,9 +2578,18 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
         # Step 3: 提取结果
         _progress("extract", "running")
         results = extract_adp_results(full_text, closeout_data, start_ts, end_ts, file_urls)
+        _report_ok = _apply_report_identity_guard(jira_key, results)
+        _terminal_failure = not _report_ok
+        if not _report_ok:
+            results["完成状态"] = "分析失败"
+            results["分析失败归因"] = "报告归属异常"
+            out["error"] = "报告归属异常"
+            out["failure_detail"] = "报告文件名/URL 与当前 Jira 不一致"
         out["results"] = results
         out["full_text"] = full_text  # 返回完整分析文本供前端展示
         out["file_urls"] = file_urls
+        continuation_rounds = []
+        out["continuation_rounds"] = continuation_rounds
         _progress("extract", "done", f"完成状态={results.get('完成状态', '')}")
         # 将 trace_id 写入结果（供飞书表格展示）
         if trace_id:
@@ -2240,13 +2615,41 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
         _content_safety_rounds = 0
         _delivery_detected = False  # 续接响应含交付/收口意图，下一轮直接要报告
         for cont_idx in range(max_continues):
+            if _terminal_failure:
+                break
+            if _stop_requested(stop_event):
+                logger.info("ADP 续接前检测到停止信号，停止续接: %s", jira_key)
+                out["stopped"] = True
+                break
             if err_code in CONTENT_SAFETY_CODES:
                 _content_safety_rounds += 1
                 if _content_safety_rounds > 2:
                     results["完成状态"] = "分析失败"
-                    results["分析失败归因"] = "输出内容安全"
+                    results["分析失败归因"] = "内容安全"
                     logger.warning("ADP 内容安全拦截连续失败，停止续接: %s", jira_key)
                     break
+            # 报告已捕获：不再发“继续分析/追问应答”，只做后续下载或上传校验
+            _has_captured_report = bool(
+                results.get("_report_url") or results.get("_report_file_token")
+                or any(str(f.get("name", "")).endswith(".html") for f in (file_urls or [])))
+            if _has_captured_report:
+                if signal_info.get("has_cards") or signal_info.get("questionnaire"):
+                    logger.info("ADP 已捕获报告，跳过追问自动应答: %s", jira_key)
+                break
+            # 输入/证据硬阻塞或智能体明确拒答/无结论：立即停止自动续接
+            _blocker_cat, _blocker_marker = _detect_response_blocker(full_text)
+            _reply_method = str(signal_info.get("reply_method", "") or "")
+            if not _blocker_cat and _reply_method in NO_REPORT_REPLY_METHODS:
+                _blocker_cat = "智能体拒答" if _reply_method == "3" else "智能体追问"
+                _blocker_marker = f"ReplyMethod={_reply_method}"
+            if _blocker_cat:
+                logger.warning("ADP 检测到终止性返回，停止续接: jira=%s category=%s marker=%s",
+                               jira_key, _blocker_cat, _blocker_marker)
+                results["完成状态"] = "分析失败"
+                results["分析失败归因"] = _blocker_cat
+                out["failure_detail"] = f"响应命中终止信号: {_blocker_marker}"
+                _progress("adp_continue", "fail", f"终止续接：{_blocker_cat}")
+                break
             # 前置判断：没有任何报告链接 → 视为“可疑未完成”，参与续接决策
             _no_report = not results.get("_report_url")
             _has_closing = any(k in full_text for k in COMPLETE_SECTION_MARKERS)
@@ -2266,7 +2669,7 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                 _delivery_detected = False  # 重置，避免重复触发
             else:
                 _concluded = bool(_no_report and _looks_concluded(full_text))
-            _continue_prompt = "继续"
+            _continue_prompt = CONTINUE_TAIL_PROMPT if _tail_incomplete else CONTINUE_STEP_PROMPT
             _has_report_path = bool(_generated_report_path(full_text or "")
                                     or re.search(r"(report_(?:full|degraded|sanitized)[^\s<>`]*\.html)", full_text or ""))
             # 已收案（输出含“收案成功”）：报告已渲染、只差上传，报告快要出了
@@ -2280,7 +2683,7 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                         break
                     # 已收案：报告已渲染、只差上传 → 定向追链接 3 次无果后改发“继续”推进交付
                     logger.info("ADP 已收案且定向追链接 3 次无果，转发继续: %s", jira_key)
-                    _continue_prompt = "继续"
+                    _continue_prompt = CONTINUE_STEP_PROMPT
                 else:
                     _report_requested += 1
                     _report_path = _generated_report_path(full_text or "")
@@ -2288,17 +2691,17 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                     if _report_path:
                         _continue_prompt = (
                             f"报告文件 {_report_path} 已生成，请只执行 FileToURL 上传这个精确路径并返回下载链接，"
-                            "不要重新分析，不要重复生成报告"
+                            "不要重新分析，不要重复生成报告；若该路径不存在，请先确认实际报告路径后再上传"
                         )
                     elif _html_m:
                         _continue_prompt = (
                             f"报告文件 {_html_m.group(1)} 已生成，请只执行 FileToURL 上传该文件并返回下载链接，"
-                            "不要重新分析，不要重复生成报告"
+                            "不要重新分析，不要重复生成报告；若该路径不存在，请先确认实际报告路径后再上传"
                         )
                     else:
-                        _continue_prompt = "请把当前结论生成 HTML 分析报告，并给出下载链接"
+                        _continue_prompt = REPORT_READY_PROMPT
             if _force_final and not _tail_incomplete:
-                _continue_prompt = "停止继续取证，基于已收集证据直接输出最终结论和 HTML 报告"
+                _continue_prompt = FORCE_FINAL_PROMPT
             if err_code in CONTENT_SAFETY_CODES:
                 _continue_prompt = CONTENT_SAFETY_CONTINUE_PROMPT
             need_continue = (
@@ -2344,19 +2747,30 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                 _progress("adp_continue", "running", "智能体追问，自动应答继续")
             if not need_continue and not need_resend and not need_new_session:
                 break
+            _before_results = dict(results)
             if need_new_session:
                 # 会话冲突：换新会话ID重发原始消息
+                if _stop_requested(stop_event):
+                    logger.info("ADP 换新会话前检测到停止信号，取消重试: %s", jira_key)
+                    out["stopped"] = True
+                    break
                 new_conv_id = uuid.uuid4().hex[:32]
                 _progress("adp_continue", "running", f"会话冲突({err_code})，换新ID重试")
                 logger.warning("ADP 会话冲突 %s，换新会话ID %s 重试", err_code, new_conv_id[:12])
+                _round_prompt, _round_conv = "换新会话重发原始消息", new_conv_id
                 cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = call_adp_sse_stream(
                     message, keepalive_cb=keepalive_cb, stop_event=stop_event, conversation_id=new_conv_id)
             elif need_continue:
                 # 续接必须复用原会话：优先用 response.created 里的 ConversationId
                 _conv_use = signal_info.get("conversation_id") or trace_id
+                if _stop_requested(stop_event):
+                    logger.info("ADP 续接调用前检测到停止信号，取消本轮: %s", jira_key)
+                    out["stopped"] = True
+                    break
                 _progress("adp_continue", "running", f"第{cont_idx+1}轮续接")
-                logger.info("ADP 续接第%d次（prompt=%s, conv=%s）", cont_idx + 1,
+                logger.info("ADP 续接第%d次（jira=%s prompt=%s, conv=%s）", cont_idx + 1, jira_key,
                             _continue_prompt[:20], (_conv_use or "")[:12])
+                _round_prompt, _round_conv = _continue_prompt, _conv_use or ""
                 cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = call_adp_sse_stream(
                     _continue_prompt, keepalive_cb=keepalive_cb, stop_event=stop_event, conversation_id=_conv_use)
             else:
@@ -2371,15 +2785,29 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                 # 可中断退避：每 0.5s 检查 stop_event
                 _waited = 0.0
                 while _waited < backoff:
-                    if stop_event is not None and stop_event.is_set():
+                    if _stop_requested(stop_event):
                         logger.info("ADP 限流退避等待中被停止")
                         _stamp_elapsed()
                         return out
                     time.sleep(min(0.5, backoff - _waited))
                     _waited += 0.5
                 _conv_use = signal_info.get("conversation_id") or trace_id
+                if _stop_requested(stop_event):
+                    logger.info("ADP 限流重发前检测到停止信号，取消重发: %s", jira_key)
+                    out["stopped"] = True
+                    break
+                _round_prompt, _round_conv = "限流退避后重发原始消息", _conv_use or ""
                 cont_text, cont_urls, cont_close, cont_start, cont_end, cont_tid, cont_sig = call_adp_sse_stream(
                     message, keepalive_cb=keepalive_cb, stop_event=stop_event, conversation_id=_conv_use)
+            _round_stopped = _stop_requested(stop_event)
+            _record_continuation_round(
+                continuation_rounds, jira_key, cont_idx + 1, _round_prompt, _round_conv,
+                cont_tid or trace_id, cont_text, cont_urls, cont_close, cont_sig or signal_info,
+                stopped=_round_stopped)
+            if _round_stopped:
+                logger.info("ADP 续接返回后检测到停止信号，停止后续续接: %s", jira_key)
+                out["stopped"] = True
+                break
             # 续接后保留第一次开始时间，结束时间更新为最后一次返回
             if need_new_session and cont_start:
                 start_ts = cont_start
@@ -2388,24 +2816,7 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
             if cont_end:
                 end_ts = cont_end
             # 合并结果
-            _prev_len = len(full_text)
             full_text += ("\n" + cont_text) if cont_text else ""
-            # 续接无实质进展（工具截断或结尾残缺）：连续 2 轮新增不足 200 字就切换为直接出报告
-            _still_truncated = _looks_truncated(full_text) and not results.get("_report_url")
-            # 正文仍以半句结尾时不做"强制收尾"：此时发"停止继续取证"会让智能体放弃没写完的内容，
-            # 应继续发"继续"直到写完或用满续接轮数
-            _tail_now = _ends_with_cut_off(full_text or "")
-            if _trunc_mid or _still_truncated:
-                if len(full_text) - _prev_len < 200:
-                    _no_progress_rounds += 1
-                    if _no_progress_rounds >= 2 and not _tail_now:
-                        _force_final = True
-                        logger.warning("ADP 续接连续无进展，切换为直接出报告: %s", jira_key)
-                    elif _tail_now:
-                        logger.info("ADP 正文仍不完整，继续发继续（无进展第%d轮）: %s",
-                                    _no_progress_rounds, jira_key)
-                else:
-                    _no_progress_rounds = 0
             file_urls.extend(cont_urls)
             if cont_tid:
                 # 保留首次调用的 trace_id（与 records API 对齐），续接 trace_id 仅记录日志
@@ -2428,6 +2839,15 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                 closeout_data = cont_close
             # 重新提取
             results = extract_adp_results(full_text, closeout_data, start_ts, end_ts, file_urls)
+            if not _apply_report_identity_guard(jira_key, results):
+                results["完成状态"] = "分析失败"
+                results["分析失败归因"] = "报告归属异常"
+                out["error"] = "报告归属异常"
+                out["failure_detail"] = "续接返回的报告文件名/URL 与当前 Jira 不一致"
+                out["results"] = results
+                _terminal_failure = True
+                logger.warning("ADP 续接报告归属异常，停止续接: %s", jira_key)
+                break
             if trace_id:
                 results["traceid"] = trace_id
             # 续接后 results 被重建，恢复首次调用的 traceid排查
@@ -2448,7 +2868,40 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                 break
             logger.warning("ADP 续接第%d次仍未产出报告", cont_idx + 1)
             _progress("adp_continue", "running", f"第{cont_idx+1}次续接仍无报告")
-            # 本轮无新内容返回：不再发“继续”，按 8.1 切换为直接输出结论与报告
+            # 续接返回本身出现证据阻塞/拒答/无结论：不再继续堆“继续”
+            _post_blocker, _post_marker = _detect_response_blocker(cont_text)
+            if _post_blocker:
+                logger.warning("ADP 续接返回终止信号，停止后续续接: jira=%s category=%s marker=%s",
+                               jira_key, _post_blocker, _post_marker)
+                results["完成状态"] = "分析失败"
+                results["分析失败归因"] = _post_blocker
+                out["failure_detail"] = f"续接响应命中终止信号: {_post_marker}"
+                break
+            # 结构化进展判断：报告上传/补报告话术仍按 8.1 的 3 次上限；
+            # 普通“继续”话术连续 2 轮无结构化进展就停止，不再无脑续满 6 轮。
+            _round_prompt_text = str(_round_prompt or "")
+            _is_report_prompt = any(k in _round_prompt_text for k in (
+                "生成 HTML 分析报告", "生成HTML报告", "FileToURL", "上传这个精确路径", "上传该文件"))
+            _tail_now = _ends_with_cut_off(full_text or "")
+            if _is_report_prompt:
+                _no_progress_rounds = 0
+            else:
+                _structured_progress = _round_has_structured_progress(
+                    cont_text, cont_urls, cont_close, _before_results, results)
+                if _structured_progress:
+                    _no_progress_rounds = 0
+                else:
+                    _no_progress_rounds += 1
+                    logger.info("ADP 续接第%d次无结构化进展（连续%d轮）: %s",
+                                cont_idx + 1, _no_progress_rounds, jira_key)
+                if _no_progress_rounds >= 2 and not _tail_now:
+                    results["完成状态"] = "分析失败"
+                    results["分析失败归因"] = "无有效进展"
+                    out["failure_detail"] = "续接连续2轮无结构化进展"
+                    logger.warning("ADP 续接连续2轮无结构化进展，停止: %s", jira_key)
+                    _progress("adp_continue", "fail", "连续无有效进展，停止续接")
+                    break
+            # 本轮无新内容返回：按既有规则切换为直接输出结论与报告
             if not (cont_text or "").strip() and not cont_urls:
                 _force_final = True
                 logger.warning("ADP 续接第%d次无新内容返回，切换为直接出报告: %s", cont_idx + 1, jira_key)
@@ -2493,18 +2946,28 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
         else:
             results["耗时(分)"] = str(round(_total_elapsed_sec / 60, 1))
 
-        # 续接后仍无报告：按截断/收口细分
-        if not results.get("_report_url") and results.get("完成状态") == "分析失败":
-            if _trunc_mid:
-                results["分析失败归因"] = "流中断（工具调用截断）"
+        # 续接后仍无报告：平台错误码优先，其次终止/进展归因，最后文本形态
+        if results.get("完成状态") == "分析失败":
+            _existing_reason = results.get("分析失败归因", "")
+            if signal_info.get("error_code"):
+                _detail = classify_adp_failure(
+                    error=out.get("error", ""), full_text=full_text,
+                    attachment_count=len(attachments), signal_info=signal_info)
+                results["分析失败归因"] = short_failure_category(_detail)
+                out["failure_detail"] = _detail
+            elif _existing_reason:
+                results["分析失败归因"] = short_failure_category(_existing_reason)
+            elif _trunc_mid:
+                results["分析失败归因"] = "流式中断"
             elif _concluded or _report_requested:
-                results["分析失败归因"] = "智能体收口无报告"
-
-        # 续接后仍无报告的最终归类
-        if results.get("完成状态") == "分析失败" and not results.get("分析失败归因"):
-            results["分析失败归因"] = classify_adp_failure(
-                error=out.get("error", ""), full_text=full_text,
-                attachment_count=len(attachments), signal_info=signal_info)
+                results["分析失败归因"] = "报告未产出"
+            else:
+                _detail = classify_adp_failure(
+                    error=out.get("error", ""), full_text=full_text,
+                    attachment_count=len(attachments), signal_info=signal_info)
+                results["分析失败归因"] = short_failure_category(_detail)
+                out["failure_detail"] = _detail
+            out["fail_type"] = results["分析失败归因"]
 
         # Step 3.5: 下载 HTML 报告到本地，上传为多维表格附件
         report_url = results.get("_report_url", "")
@@ -2549,13 +3012,16 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                 # 下载失败：根据错误码区分归类
                 results["完成状态"] = "分析失败"
                 if error_code == "HTTP_403":
-                    results["分析失败归因"] = "报告下载被拒绝（403 Forbidden，签名URL可能已过期）"
+                    _dl_detail = "报告下载被拒绝（403 Forbidden，签名URL可能已过期）"
                 elif error_code.startswith("HTTP_4"):
-                    results["分析失败归因"] = f"报告下载失败（{error_code}，链接可能已失效）"
+                    _dl_detail = f"报告下载失败（{error_code}，链接可能已失效）"
                 elif error_code.startswith("HTTP_5"):
-                    results["分析失败归因"] = f"报告下载服务端错误（{error_code}）"
+                    _dl_detail = f"报告下载服务端错误（{error_code}）"
                 else:
-                    results["分析失败归因"] = "分析完成但未产出HTML报告"
+                    _dl_detail = "分析完成但未产出HTML报告"
+                results["分析失败归因"] = short_failure_category(_dl_detail)
+                out["failure_detail"] = _dl_detail
+                out["fail_type"] = results["分析失败归因"]
                 results.pop("报告链接（分析报告、可观测报告）", None)
             # HTML 报告中的"断点模块"优先级高于文本提取，覆盖"问题模块"字段
             html_module = _extract_module_from_html(local_path)
@@ -2585,7 +3051,9 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
         elif is_sandbox:
             # 沙箱 URL 不可下载：没有实际拿到 HTML 报告 → 分析失败
             results["完成状态"] = "分析失败"
-            results["分析失败归因"] = "沙箱报告不可下载，未拿到 HTML 报告"
+            results["分析失败归因"] = "报告下载失败"
+            out["failure_detail"] = "沙箱报告不可下载，未拿到 HTML 报告"
+            out["fail_type"] = results["分析失败归因"]
             rc = results.get("agent分析的root cause", "") or ""
             if report_url and report_url not in rc:
                 results["agent分析的root cause"] = (rc + f"\n报告链接: {report_url}").strip()
@@ -2595,7 +3063,9 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
             # 无任何报告链接：保留已判定的截断/收口分类
             results["完成状态"] = "分析失败"
             _existing = results.get("分析失败归因") or ""
-            if _existing not in ("流中断（工具调用截断）", "智能体收口无报告", "ADP 无返回"):
+            if _existing and _existing not in ("流中断（工具调用截断）", "智能体收口无报告", "ADP 无返回"):
+                results["分析失败归因"] = short_failure_category(_existing)
+            else:
                 _has_closing_text = any(k in full_text for k in COMPLETE_SECTION_MARKERS)
                 _unfinished_hint = (
                     _trunc_mid
@@ -2603,10 +3073,13 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                     or _looks_like_process_narration(full_text)
                     or (len(full_text or "") >= 300 and not _has_closing_text)
                 )
-                results["分析失败归因"] = (
-                    "流中断（工具调用截断）" if _trunc_mid
-                    else ("未完成（疑似流中断）" if _unfinished_hint else "分析完成但未产出HTML报告")
-                )
+                if _trunc_mid:
+                    results["分析失败归因"] = "流式中断"
+                elif _unfinished_hint:
+                    results["分析失败归因"] = "流式中断"
+                else:
+                    results["分析失败归因"] = "报告未产出"
+            out["fail_type"] = results["分析失败归因"]
             results.pop("报告链接（分析报告、可观测报告）", None)
 
         # traceid 排查：仅成功记录生成；失败记录改用云端 ADP 报告链接
@@ -2636,7 +3109,8 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                                     description=description, trigger_time=trigger_time,
                                     attachment_count=len(attachments), results=results,
                                     elapsed_sec=out.get("elapsed_sec", 0),
-                                    trace_id=out.get("trace_id", ""))
+                                    trace_id=out.get("trace_id", ""),
+                                    continuation_rounds=out.get("continuation_rounds", []))
         # 原始 JSON 与 HTML 分开发布：JSON 上传到云端报告文件夹，HTML 仍为附件
         _raw_json_url = upload_adp_raw_json(jira_key, report_dir)
         if _raw_json_url:
@@ -2749,7 +3223,9 @@ def run_adp_single(jira_key: str, description: str, trigger_time: str, progress_
                                            attachment_count=len(attachments), signal_info=signal_info)
         out["fail_type"] = _ft
         # 失败时始终覆盖为本次最新原因；分析失败归因直接用短分类，不再写“原因”字段
-        _res["分析失败归因"] = short_failure_category(_ft) if _ft else "待人工排查"
+        _short_ft = short_failure_category(_ft) if _ft else "待人工排查"
+        out["fail_type"] = _short_ft
+        _res["分析失败归因"] = _short_ft
         _res.pop("原因", None)
         if _res.get("完成状态") in ("分析失败", "无法分析"):
             _res.pop("置信度", None)

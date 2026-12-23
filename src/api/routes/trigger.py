@@ -436,7 +436,7 @@ def _query_latest_error_mappings(bugids: list, with_meta: bool = False) -> dict:
             jira_no = _bitable_text(fields.get("jira号", ""))
             if not jira_no or jira_no not in chunk_set:
                 continue
-            analysis_result = _bitable_text(fields.get("分析结果", ""))
+            analysis_result = _bitable_text(fields.get("分析结果", "")).strip()
             if analysis_result != "失败":
                 continue
             done_time = _bitable_text(fields.get("分析开始时间", ""))

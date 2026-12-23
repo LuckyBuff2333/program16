@@ -45,10 +45,9 @@ def _stub_env(monkeypatch, task_delay=0.15, sync_sink=None):
                         lambda *a, **k: {"fields": {"summary": "desc"}})
     # 批次记录会真实上传飞书文件，单测必须打桩
     monkeypatch.setattr(adp_ops, "save_adp_batch_log", lambda *a, **k: {})
-    # 总耗时累加统一走 apply_adp_batch_total，在这里拦下来只记录不落库
-    monkeypatch.setattr(adp_ops, "apply_adp_batch_total",
-                        sync_sink or (lambda app_token, table_id, batch_minutes,
-                                      batch_has_success: 0.0))
+    # 表内批次号总耗时重算在这里拦下来只记录不落库
+    monkeypatch.setattr(adp_ops, "recompute_adp_table_total",
+                        sync_sink or (lambda app_token, table_id: 0.0))
 
     state = {"active": 0, "max_active": 0, "done": 0}
     lock = threading.Lock()
@@ -151,12 +150,11 @@ def test_parallel_size_invalid_fallback(monkeypatch):
 
 
 def test_total_sync_touches_only_selected_table(monkeypatch):
-    """总耗时只累加本次选中的表，不读取、不修改主表或其它子表"""
+    """总耗时只重算本次选中的表，不读取、不修改主表或其它子表"""
     synced = []
     _collect_events(
         {"bugids": ["VCU-1", "VCU-2"], "batch_size": 2}, monkeypatch,
-        sync_sink=lambda app_token, table_id, batch_minutes, batch_has_success:
-            synced.append((table_id, batch_minutes)) or 0.0)
+        sync_sink=lambda app_token, table_id: synced.append(table_id) or 0.0)
     selected = adp_ops._get_adp_cfg()["bitable_table_id"]
-    assert synced, "应累加当前表的总耗时"
-    assert {t for t, _ in synced} == {selected}
+    assert synced, "应重算当前表的总耗时"
+    assert set(synced) == {selected}

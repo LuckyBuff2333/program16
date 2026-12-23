@@ -70,9 +70,13 @@ def _adp_text_payload(result: dict) -> dict:
 
 
 def _adp_fail_type(result: dict) -> str:
-    """ADP 结果的失败类型（失败归因）；成功时为空字符串"""
+    """ADP 结果的失败类型（简明失败归因）；成功时为空字符串"""
     result = result or {}
-    return result.get("fail_type") or (result.get("results") or {}).get("分析失败归因", "")
+    value = result.get("fail_type") or (result.get("results") or {}).get("分析失败归因", "")
+    if value:
+        from src.services.adp_ops import short_failure_category
+        return short_failure_category(value)
+    return ""
 
 
 def _fail(message: str, extra: dict = None):
@@ -6493,8 +6497,8 @@ async def test_adp_batch(request: Request):
                         it = futures.pop(f)
                         _item_start_times[bugid]["accumulated"] = elapsed
                         r = {"ok": False, "jira_key": bugid, "error": f"单条任务超时自动取消（累计 {int(elapsed // 60)} 分钟）",
-                             "results": {"完成状态": "分析失败", "分析失败归因": "单条任务超时（90分钟）"},
-                             "fail_type": "单条任务超时自动取消",
+                             "results": {"完成状态": "分析失败", "分析失败归因": "模型超时"},
+                             "fail_type": "模型超时",
                              "start_time": _item_start_times.get(bugid, {}).get("start_str", ""),
                              "end_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
                         batch_results.append(r)
@@ -6804,6 +6808,16 @@ async def test_adp_lookup(request: Request):
             return path
 
         # ── Step 2: 队列式并发执行 ──
+        # 表内批次号只用于区分执行批次，格式为 MMDD-序号（如 1223-01），
+        # 与云端 ADP 批次记录 adp_batch_N.csv 的编号无关。
+        _table_batch_no = ""
+        if effective_bugids:
+            try:
+                from src.services.adp_ops import next_adp_table_batch_no as _next_table_batch_no
+                _table_batch_no = _next_table_batch_no(app_token, table_id)
+                logger.info("ADP lookup 表内批次号: %s (table=%s)", _table_batch_no, table_id)
+            except Exception as _be:
+                logger.warning("ADP lookup 表内批次号生成失败: %s", _be)
         yield f"data: {_json.dumps({'type': 'start', 'total': len(effective_bugids), 'batch_size': batch_size}, ensure_ascii=False)}\n\n"
         pending = list(effective_bugids)
         all_results = []
@@ -6845,6 +6859,8 @@ async def test_adp_lookup(request: Request):
                     continue
                 write_fields = {k: v for k, v in results_dict.items()
                                 if not k.startswith("_") and k != "一致性判定(agent vs 真实情况)"}
+                if _table_batch_no:
+                    write_fields["批次号"] = _table_batch_no
                 # 目标表没有「所属仓库」列时剔除该字段，避免整批 FieldNameNotFound 失败
                 if "所属仓库" in write_fields:
                     from src.services.adp_ops import _table_has_field as _has_field
@@ -6864,7 +6880,7 @@ async def test_adp_lookup(request: Request):
                     _has_html = bool(results_dict.get("_report_file_token"))
                     if not _has_html:
                         status = "分析失败"
-                        write_fields["分析失败归因"] = "未拿到 HTML 报告"
+                        write_fields["分析失败归因"] = "报告未产出"
                     elif not _has_module_info(_module, _confidence):
                         status = "降级完成-但没模块信息"
                         write_fields.pop("agent分析的问题模块", None)
@@ -7023,7 +7039,7 @@ async def test_adp_lookup(request: Request):
                     _timed_out = bool(_item_start_times.get(bugid, {}).get("timed_out"))
                     if _timed_out and not has_html:
                         results_dict["完成状态"] = "分析失败"
-                        results_dict["分析失败归因"] = "单条任务超时（90分钟）"
+                        results_dict["分析失败归因"] = "模型超时"
 
                     item = {
                         "jira_key": bugid, "ok": ok, "has_html": has_html,
@@ -7075,7 +7091,7 @@ async def test_adp_lookup(request: Request):
                     results_dict = (r.get("result") or {}).get("results") or {}
                     if not has_html:
                         results_dict["完成状态"] = "分析失败"
-                        results_dict["分析失败归因"] = "单条任务超时（90分钟）"
+                        results_dict["分析失败归因"] = "模型超时"
                     item = {
                         "jira_key": bugid, "ok": has_html, "has_html": has_html,
                         "skipped": False, "timed_out": True,
@@ -7083,7 +7099,7 @@ async def test_adp_lookup(request: Request):
                         "bt_found": bugid in bt_map,
                         "desc_source": "bitable" if bugid in bt_map else "none",
                         "time_source": "bitable" if bugid in bt_map else "none",
-                        "fail_type": "" if has_html else "单条任务超时（90分钟）",
+                        "fail_type": "" if has_html else "模型超时",
                         "start_time": _item_start_times.get(bugid, {}).get("start_str", ""),
                         "end_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         "text_len": len(((r.get("result") or {}).get("full_text") or "")),
@@ -7097,11 +7113,11 @@ async def test_adp_lookup(request: Request):
                 item = {
                     "jira_key": bugid, "ok": False, "has_html": False,
                     "skipped": False, "timed_out": True,
-                    "results": {"完成状态": "分析失败", "分析失败归因": "单条任务超时（90分钟）"},
+                    "results": {"完成状态": "分析失败", "分析失败归因": "模型超时"},
                     "error": "", "bt_found": bugid in bt_map,
                     "desc_source": "bitable" if bugid in bt_map else "none",
                     "time_source": "bitable" if bugid in bt_map else "none",
-                    "fail_type": "单条任务超时（90分钟）",
+                    "fail_type": "模型超时",
                     "start_time": _item_start_times.get(bugid, {}).get("start_str", ""),
                     "end_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "text_len": 0, "text_preview": "", "report_path": "", "file_urls": [],
@@ -7204,13 +7220,9 @@ async def test_adp_lookup(request: Request):
         # 增量写回已在执行过程中完成（每 10 条一批），此处仅记录批次总耗时
         _lookup_elapsed = round(_time.time() - _t0, 1)
         try:
-            from src.services.adp_ops import apply_adp_batch_total, batch_wall_minutes
-            _batch_ok = any(bool(r.get("ok")) for r in all_results)
-            # 批次实际耗时 = 本批次最早 start_time ~ 最晚 end_time 的差值（墙钟）
-            _batch_minutes = batch_wall_minutes(all_results)
+            from src.services.adp_ops import recompute_adp_table_total
             await loop.run_in_executor(
-                None, lambda: apply_adp_batch_total(
-                    app_token, table_id, _batch_minutes, _batch_ok))
+                None, lambda: recompute_adp_table_total(app_token, table_id))
         except Exception:
             logger.warning("ADP lookup 批次总耗时写入失败", exc_info=True)
         if _flush_count:

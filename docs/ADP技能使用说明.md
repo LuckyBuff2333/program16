@@ -118,7 +118,7 @@ python scripts/record_lookup.py <traceid> --days 3 --refresh --page-size 50 --ex
 | 报告类型 | 配置键 | 飞书文件夹 token |
 |---|---|---|
 | traceid 排查报告 | `adp.trace_report_folder` | `Gia7fmmoqlLRCGdW5x1caCd2nfg` |
-| 完整分析报告（成功） | `adp.report_folder` | `SeCwfa1iwlLpNEd4lf9cwAZnnHf` |
+| 完整分析报告（成功） | `adp.report_folder` | `J86ifMul3ll6Cyd3tKPcdKREnTd` |
 | 失败快照 / 报错返回 | 同上 | 同上 |
 | 批次执行记录 CSV | `adp.batch_report_folder` | `Mhhdfq23flRR12die9scepr9nbd` |
 

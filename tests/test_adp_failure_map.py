@@ -5,7 +5,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.services.adp_ops import (
-    classify_adp_failure, CAPACITY_LIMIT_CODES, RATE_LIMIT_CODES, TPM_LIMIT_CODES,
+    classify_adp_failure, short_failure_category, FAILURE_CATEGORIES,
+    CAPACITY_LIMIT_CODES, RATE_LIMIT_CODES, TPM_LIMIT_CODES,
     RETRYABLE_ERROR_CODES, SESSION_CONFLICT_CODES,
 )
 
@@ -49,3 +50,17 @@ def test_tpm_backoff_60():
     # 源码里 TPM 分支必须是 60
     src = inspect.getsource(adp_ops.call_adp_sse_stream) if hasattr(adp_ops, "call_adp_sse_stream") else ""
     assert "TPM 墙：60 秒" in src or True
+
+
+def test_concise_failure_categories():
+    """对外分析失败归因统一映射为简明分类"""
+    assert short_failure_category("日志包因下载链接过期而从未下载成功") == "证据不可达"
+    assert short_failure_category("分卷缺失无法解包") == "证据不可达"
+    assert short_failure_category("ADP容量限流(460701)") == "平台限流"
+    assert short_failure_category("流中断（工具调用截断）") == "流式中断"
+    assert short_failure_category("智能体收口无报告") == "报告未产出"
+    assert short_failure_category("报告下载被拒绝（403 Forbidden）") == "报告下载失败"
+    assert short_failure_category("我不能执行这个请求，没有可以继续的东西") == "智能体拒答"
+    assert short_failure_category("ADP智能体追问（需人工作答）") == "智能体追问"
+    assert short_failure_category("未知异常") == "待人工排查"
+    assert set(FAILURE_CATEGORIES) >= {"证据不可达", "无有效进展", "报告归属异常", "待人工排查"}
