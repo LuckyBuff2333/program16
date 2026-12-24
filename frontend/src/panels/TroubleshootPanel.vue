@@ -1422,6 +1422,7 @@ export default {
     },
     onBatchHistorySelected() {
       this.batchHistory.jiraRows = []; this.batchHistory.resultFilter = ''; this.batchHistory.sourceFilter = ''; this.batchHistory.keyword = ''; this.batchHistory.manualEmpty = false;
+      this.batchHistory.assessResult = null;
       const first = this.batchHistory.selectedBatches.length ? this.batchHistory.batchList.find((b: any) => b.value === this.batchHistory.selectedBatches[0]) : null;
       this.batchHistory.selectedBatchUrl = first ? (first.url || '') : '';
     },
@@ -1470,6 +1471,7 @@ export default {
         createds.push(sel ? (sel.created_time || '') : '');
       }
       this.batchHistory.jiraLoading = true;
+      this.batchHistory.assessResult = null;
       try {
         const body = await api(`/api/data/history_jira?batch_token=${encodeURIComponent(tokens.join(','))}&batch_name=${encodeURIComponent(names.join(','))}&batch_created=${encodeURIComponent(createds.join(','))}&exclude_same_source_success=${this.batchHistory.filterSameSourceSuccess ? 'true' : 'false'}`);
         this.batchHistory.jiraRows = (body.data && body.data.rows) || [];
