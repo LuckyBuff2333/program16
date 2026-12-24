@@ -111,6 +111,19 @@ _SINGLE_SUBMIT_BATCH_LOCK = threading.Lock()
 _single_submit_batch_id = None  # 当前补给缓冲区的线上批次号（首次提交时取号占位）
 
 
+def _resolve_submit_concurrency(body: dict, exec_mode: str) -> int:
+    """解析本端提交并发：优先 submit_concurrency，兼容 analysis_concurrency；线上默认10、PC默认20，上限20"""
+    default = 20 if exec_mode == "pc" else 10
+    raw = body.get("submit_concurrency")
+    if raw in (None, ""):
+        raw = body.get("analysis_concurrency")
+    try:
+        value = int(raw) if raw not in (None, "") else default
+    except (TypeError, ValueError):
+        value = default
+    return max(1, min(20, value))
+
+
 def _ensure_single_submit_batch_id() -> str:
     """动态队列补给缓冲区首次提交时取号占位，同批后续提交复用该批次号"""
     global _single_submit_batch_id
@@ -3157,8 +3170,9 @@ async def test_prod_batch_run(request: Request):
     frontend_trigger_times = body.get("trigger_times") or {}
     # 批量执行元数据
     mode_label = "线上" if exec_mode == "online" else "PC"
+    _submit_concurrency = _resolve_submit_concurrency(body, exec_mode)
     _batch_meta = {
-        "分析并发数": str(body.get("analysis_concurrency", "6")),
+        "分析并发数": str(body.get("analysis_concurrency", _submit_concurrency)),
         "下载并发数": str(body.get("download_concurrency", "2")),
         "模型": str(body.get("model", "deepseek-v-pro")),
         "触发来源": str(body.get("trigger_source", mode_label)),
@@ -3478,7 +3492,8 @@ async def test_prod_batch_run(request: Request):
         # 批量执行接口（支持PC/线上模式）
         result_queue = queue.Queue()
         import threading as _th
-        _exec_concurrency = int(body.get("analysis_concurrency") or 6)
+        _exec_concurrency = _submit_concurrency
+        logger.info("%s执行提交并发: %d", mode_label, _exec_concurrency)
         _exec_sem = _th.Semaphore(_exec_concurrency)  # 执行阶段并发控制
         _MAX_RETRIES = 2  # 首次 + 2 次重试 = 最多 3 次
         _RETRY_DELAY = 5  # 重试基础间隔（秒），按 5/10 秒退避

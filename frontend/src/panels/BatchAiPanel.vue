@@ -215,6 +215,9 @@
                 <el-radio value="online" border @change="setBatchMeta('aiDirect','online')">线上</el-radio>
               </el-radio-group>
               <el-divider direction="vertical" />
+              <span class="param-label">提交并发</span>
+              <el-input-number v-model="aiDirect.submitConcurrency" :min="1" :max="20" size="small" style="width:90px" controls-position="right"></el-input-number>
+              <el-divider direction="vertical" />
               <el-checkbox v-model="aiDirect.filterProblemTime" size="small">查询问题发生时间</el-checkbox>
               <el-button v-if="aiDirect.filterProblemTime && aiDirect.parsed.length" type="info" size="small" :loading="aiDirect.problemTimeLoading" @click="queryVcsProblemTime">查询</el-button>
               <el-tag v-if="aiDirect.problemTimeHit" type="success" size="small">问题时间: {{ aiDirect.problemTimeHit }}/{{ aiDirect.parsed.length }}</el-tag>
@@ -390,7 +393,7 @@ export default {
         extracting: false, triggerTimes: {}, timeRows: [],
         runResults: [], runTotal: 0, runDone: 0, runDoneMsg: '',
         execMode: '',
-        analysisConcurrency: 10, downloadConcurrency: 4, model: 'deepseek-v-pro', triggerSource: 'PC', softwareVersion: '',
+        analysisConcurrency: 10, submitConcurrency: 10, downloadConcurrency: 4, model: 'deepseek-v-pro', triggerSource: 'PC', softwareVersion: '',
         filterPcSuccess: false, filterAiPreliminary: false,
         filterLoading: false, filterInfo: '',
         filterProblemTime: false, problemTimeLoading: false, problemTimes: {}, problemTimeHit: 0,
@@ -564,10 +567,16 @@ export default {
     },
 
     setBatchMeta(target, mode) {
+      const isSingle = target === 'aiDirect';
       const defaults = mode === 'online'
-        ? { analysisConcurrency: 6, downloadConcurrency: 2, model: 'deepseek-v-pro', triggerSource: '线上' }
-        : { analysisConcurrency: 10, downloadConcurrency: 4, model: 'deepseek-v-pro', triggerSource: 'PC' };
+        ? { analysisConcurrency: isSingle ? 10 : 6, downloadConcurrency: 2, model: 'deepseek-v-pro', triggerSource: '线上' }
+        : { analysisConcurrency: isSingle ? 20 : 10, downloadConcurrency: 4, model: 'deepseek-v-pro', triggerSource: 'PC' };
       Object.assign(this[target], defaults);
+      if (isSingle) {
+        // 单个执行独立使用提交并发，不复用批量页 localStorage 旧配置
+        this.aiDirect.submitConcurrency = defaults.analysisConcurrency;
+        return;
+      }
       this.loadEnvSettings(mode, target);
     },
     saveEnvSettings() {
@@ -917,7 +926,8 @@ export default {
         const resp = await fetch('/api/test/batch_ai_run', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ bugids: this.aiDirect.parsed, trigger_times: this.aiDirect.triggerTimes,
-            analysis_concurrency: this.aiDirect.analysisConcurrency, download_concurrency: this.aiDirect.downloadConcurrency,
+            analysis_concurrency: this.aiDirect.submitConcurrency, submit_concurrency: this.aiDirect.submitConcurrency,
+            download_concurrency: this.aiDirect.downloadConcurrency,
             model: this.aiDirect.model, trigger_source: this.aiDirect.triggerSource }),
           signal: this.aiDirectAbort.signal,
         });
@@ -977,7 +987,8 @@ export default {
         const isOnline = this.aiDirect.execMode === 'online';
         const url = isOnline ? '/api/test/prod_batch_run' : '/api/test/batch_ai_run';
         const body = { bugids: this.aiDirect.parsed, trigger_times: this.aiDirect.triggerTimes,
-          analysis_concurrency: this.aiDirect.analysisConcurrency, download_concurrency: this.aiDirect.downloadConcurrency,
+          analysis_concurrency: this.aiDirect.submitConcurrency, submit_concurrency: this.aiDirect.submitConcurrency,
+          download_concurrency: this.aiDirect.downloadConcurrency,
           model: this.aiDirect.model, trigger_source: this.aiDirect.triggerSource, skip_cloud_dedup: true };
         if (isOnline) body.skip_existing = false;
         const resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: this.aiDirectAbort.signal });
