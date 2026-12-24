@@ -400,6 +400,7 @@
               <el-checkbox v-model="batchHistory.manualEmpty" size="small">人工审核为空</el-checkbox>
               <el-checkbox v-model="batchHistory.filterSameSourceSuccess" size="small">过滤同来源已成功</el-checkbox>
               <el-tag type="info" size="small">显示 {{ getFilteredBatchHistory().length }} / 共 {{ batchHistory.jiraRows.length }} 条</el-tag>
+              <el-tag type="warning" size="small">分析中:{{ batchAnalyzingRows.length }}条</el-tag>
             </div>
             <el-alert v-if="batchHistory.filterSameSourceSuccess" :closable="false" type="success" show-icon
               :title="`同来源已成功过滤 ${batchHistory.filteredSuccessCount} 个`" style="margin-bottom:8px" />
@@ -436,6 +437,42 @@
               </el-table-column>
               <el-table-column prop="分析开始时间" label="分析开始时间" width="160" sortable show-overflow-tooltip></el-table-column>
             </el-table>
+            <div v-if="batchAnalyzingRows.length" style="margin-top:12px">
+              <div style="font-size:13px;font-weight:600;color:#606266;margin-bottom:6px">分析中（{{ batchAnalyzingRows.length }}）</div>
+              <el-table :data="batchAnalyzingRows" size="small" stripe max-height="260">
+                <el-table-column type="index" label="#" width="45"></el-table-column>
+                <el-table-column prop="jira号" label="jira号" width="120" sortable show-overflow-tooltip></el-table-column>
+                <el-table-column prop="分析结果" label="分析结果" width="90" sortable>
+                  <template #default="{row}"><el-tag v-if="row['分析结果']" :type="row['分析结果']==='成功'?'success':'danger'" size="small">{{ row['分析结果'] }}</el-tag><span v-else>-</span></template>
+                </el-table-column>
+                <el-table-column prop="数据沉淀命中" label="数据沉淀" width="90" sortable>
+                  <template #default="{row}">
+                    <el-tag v-if="row['数据沉淀命中']==='命中'" type="success" size="small">命中</el-tag>
+                    <el-tag v-else-if="row['数据沉淀命中']==='未命中'" type="warning" size="small">未命中</el-tag>
+                    <span v-else style="color:#c0c4cc">-</span>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="执行结果" label="批量结果" width="90">
+                  <template #default="{row}"><el-tag v-if="row['执行结果']" :type="row['执行结果']==='成功'?'success':'danger'" size="small" effect="plain">{{ row['执行结果'] }}</el-tag><span v-else>-</span></template>
+                </el-table-column>
+                <el-table-column prop="触发来源" label="触发来源" width="100" show-overflow-tooltip>
+                  <template #default="{row}">
+                    <el-tag v-if="row['触发来源']" :type="row['触发来源']==='parseFullTicket'?'':row['触发来源']==='feishu_bot'?'warning':'info'" size="small" effect="plain">
+                      {{ ({parseFullTicket:'线上',feishu_bot:'飞书机器人',jira_analyze:'PC'})[row['触发来源']] || row['触发来源'] }}
+                    </el-tag><span v-else style="color:#c0c4cc">-</span>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="错误信息" label="错误信息" min-width="160" show-overflow-tooltip>
+                  <template #default="{row}">
+                    <el-popover v-if="row['错误信息']" placement="top" :width="360" trigger="hover">
+                      <template #reference><span class="text-truncate-cell" style="color:#f56c6c">{{ row['错误信息'] }}</span></template>
+                      <div style="white-space:pre-wrap;word-break:break-all;user-select:text;cursor:text">{{ row['错误信息'] }}</div>
+                    </el-popover><span v-else>-</span>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="分析开始时间" label="分析开始时间" width="160" sortable show-overflow-tooltip></el-table-column>
+              </el-table>
+            </div>
             <el-card v-if="batchHistory.assessResult" shadow="never" style="margin-top:10px;padding:6px 0">
               <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
                 <el-tag type="info">批量执行: {{ batchHistory.assessResult.total }} 个</el-tag>
@@ -559,6 +596,10 @@ export default {
     },
     batchUnmatchedCount() {
       return (this.batchHistory.jiraRows || []).length - this.batchMatchedCount;
+    },
+    batchAnalyzingRows() {
+      // 总数减去已完成（已匹配到数据沉淀）的记录，即当前仍在分析中的批次 Jira
+      return (this.batchHistory.jiraRows || []).filter((r: any) => !String(r['分析开始时间'] || '').trim());
     },
     batchSuccessRate() {
       const denom = this.batchSuccessCount + this.batchFailCount;
@@ -1460,9 +1501,15 @@ export default {
       this.batchHistory.assessing = true; this.batchHistory.assessResult = null;
       try {
         const bugids = this.batchHistory.jiraRows.map((r: any) => r['jira号']).filter(Boolean);
+        const assessedRows = this.batchHistory.jiraRows.map((r: any) => ({
+          jira号: r['jira号'] || '',
+          _record_id: r['_record_id'] || '',
+          分析开始时间: r['分析开始时间'] || '',
+          分析问题时间: r['分析问题时间'] || '',
+        })).filter((r: any) => r.jira号);
         const selected = this.batchHistory.batchList.find((b: any) => b.value === this.batchHistory.selectedBatches[0]);
         const docCreatedTime = selected ? (selected.created_time || '') : '';
-        const body = await api('/api/test/batch_quality_assess', { method: 'POST', body: JSON.stringify({ bugids, doc_created_time: docCreatedTime }) });
+        const body = await api('/api/test/batch_quality_assess', { method: 'POST', body: JSON.stringify({ bugids, rows: assessedRows, doc_created_time: docCreatedTime }) });
         if (body.data) { const a = (body.data as any).assessment; this.batchHistory.assessResult = a; ElMessage.success(`评估完成: ${a.total}个`); }
       } catch (e: any) { ElMessage.warning('质量评估失败: ' + e.message); } finally { this.batchHistory.assessing = false; }
     },

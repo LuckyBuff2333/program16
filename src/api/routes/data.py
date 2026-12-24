@@ -1,6 +1,7 @@
 """数据管理路由：历史批次查询、云端同步、Jira 聚合"""
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
@@ -35,11 +36,36 @@ def data_history_batches():
     folder_token = _get_batch_folder_token()
     if not folder_token:
         return _fail("未配置 batch_folder_token，无法读取云端历史")
+    started = time.time()
     try:
-        files = feishu_client.list_folder_files(folder_token, recursive=True)
+        # 先只列根目录，再对日期子文件夹按 6 并发扫描，避免逐个串行请求
+        top_items = feishu_client.list_folder_files(folder_token, recursive=False)
+        top_folders = [f for f in top_items if f.get("type") == "folder" and f.get("token")]
+        files = [f for f in top_items if f.get("type") != "folder"]
+
+        def _scan_sub_folder(folder_item):
+            sub_token = folder_item.get("token", "")
+            sub_name = folder_item.get("name", "")
+            try:
+                sub_files = feishu_client.list_folder_files(sub_token, recursive=True)
+            except Exception as e:
+                logger.warning("扫描批次子文件夹失败 %s: %s", sub_name, e)
+                return []
+            for sf in sub_files:
+                nested = sf.get("folder", "")
+                sf["folder"] = f"{sub_name}/{nested}".rstrip("/") if nested else sub_name
+            return sub_files
+
+        if top_folders:
+            workers = min(6, len(top_folders))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="batch-folder") as pool:
+                for sub_files in pool.map(_scan_sub_folder, top_folders):
+                    files.extend(sub_files)
     except Exception as e:
         logger.warning("读取云端批次列表失败: %s", e)
         return _fail(f"读取云端批次列表失败: {e}")
+    logger.info("云端批次列表扫描完成: 顶层子文件夹 %d 个，文件 %d 个，耗时 %.2fs",
+                len(top_folders), len(files), time.time() - started)
     batches = []
     for f in files:
         f_name = f.get("name", "")
@@ -303,7 +329,7 @@ def data_history_jira(
                     # 先保留同 Jira 的最新记录，避免“批次有 Jira 但排查内容为空”。
                     _ = earliest_time
                     bitable_records_map.setdefault(jira_key, []).append(
-                        _flatten_bitable_record(fields, report_field))
+                        {**_flatten_bitable_record(fields, report_field), "_record_id": rec.get("record_id", "")})
         except Exception as e:
             logger.warning("批次聚合：多维表格查询失败: %s", e)
     rows = []
@@ -340,6 +366,7 @@ def data_history_jira(
                 "rootcause": bf.get("rootcause", ""),
                 "AI评论总结": bf.get("AI评论总结", ""),
                 "结果置信度": bf.get("结果置信度", ""),
+                "_record_id": bf.get("_record_id", ""),
             })
         else:
             rows.append({

@@ -1903,7 +1903,7 @@ async def test_batch_ai_run(request: Request):
 @router.post("/api/test/batch_quality_assess", response_model=ApiResponse)
 async def test_batch_quality_assess(request: Request):
     """本批次质量评估：统计成功率/耗时，扫描多维表格补写缺失的执行时间"""
-    import os, re, json
+    import os, re, json, time
     from src.clients import feishu_client
     body = await request.json() or {}
     bugids = body.get("bugids") or []
@@ -1914,19 +1914,47 @@ async def test_batch_quality_assess(request: Request):
     app_token, table_id = cfg.get("app_token", ""), cfg.get("table_id", "")
     if not app_token or not table_id:
         return _fail("多维表格未配置")
-    bitable = await _run_blocking(feishu_client.list_bitable_records, app_token, table_id)
     jira_set = set(bugids)
+    _query_start = time.time()
+    frontend_rows = body.get("rows")
+    if isinstance(frontend_rows, list) and frontend_rows:
+        # 直接使用前端已查询并展示的批次数据，不再重复查询数据沉淀表
+        bitable = [{
+            "record_id": str(r.get("_record_id") or r.get("record_id") or "").strip(),
+            "fields": {
+                "jira号": r.get("jira号", ""),
+                "分析开始时间": r.get("分析开始时间", ""),
+                "分析问题时间": r.get("分析问题时间", ""),
+            },
+        } for r in frontend_rows if isinstance(r, dict)]
+        logger.info("批次质量评估: 使用前端已加载 %d 条记录，未重复查询数据沉淀表", len(bitable))
+    else:
+        # 兼容旧调用：按 Jira 号字段索引查询，避免全量扫描数据沉淀表
+        bitable = await _run_blocking(
+            feishu_client.search_bitable_records_by_field,
+            app_token, table_id, "jira号", list(jira_set),
+            field_names=["jira号", "分析开始时间", "分析问题时间"],
+            timeout=30, max_workers=4,
+        )
+        logger.info("批次质量评估: 查询 %d 个 Jira 耗时 %.2fs，命中 %d 条",
+                    len(jira_set), time.time() - _query_start, len(bitable))
     latest_done, missing_exec = "", []
+    missing_keys = set()
     for rec in bitable:
         fields = rec.get("fields", {})
-        jid = _bitable_text(fields.get("jira号", ""))
+        jid = _bitable_text(fields.get("jira号", "")).strip()
         if jid not in jira_set:
+            continue
+        rec_id = str(rec.get("record_id", "")).strip()
+        # 前端未命中数据沉淀的行没有 record_id，不参与补写
+        if not rec_id:
             continue
         dt = _bitable_text(fields.get("分析开始时间", ""))
         if dt > latest_done:
             latest_done = dt
-        if not _bitable_text(fields.get("分析问题时间", "")).strip():
-            missing_exec.append({"record_id": rec["record_id"], "jira_no": jid})
+        if not _bitable_text(fields.get("分析问题时间", "")).strip() and rec_id not in missing_keys:
+            missing_keys.add(rec_id)
+            missing_exec.append({"record_id": rec_id, "jira_no": jid})
     # 优先使用云端文档创建时间，否则回退到本地 CSV 创建时间
     csv_ctime = doc_created_time if doc_created_time else ""
     if not csv_ctime:
